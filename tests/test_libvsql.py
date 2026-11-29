@@ -37,6 +37,15 @@ FUNCTIONS = [
     "set_scrollable",
     "fetch_row",
     "transaction_active",
+    "create_function",
+    "describe_argument",
+    "get_argument",
+    "set_result",
+    "set_error",
+    "create_virtual_table",
+    "set_column",
+    "add_row",
+    "end_table",
 ]
 
 
@@ -92,6 +101,17 @@ def test_wrong_arguments(name):
         lambda: lib.set_scrollable(INVALID, True),
         lambda: lib.fetch_row(INVALID, b"i"),
         lambda: lib.transaction_active(lib.SQL_HANDLE_STMT, INVALID),
+        lambda: lib.create_function(
+            INVALID, "CREATE FUNCTION f() RETURNS INTEGER LANGUAGE C NO SQL EXTERNAL", print),
+        lambda: lib.describe_argument(INVALID, 1),
+        lambda: lib.get_argument(INVALID, 1, "i"),
+        lambda: lib.set_result(INVALID, lib.SQL_BIGINT, 1),
+        # A message that's too long is cut short first.
+        lambda: lib.set_error(INVALID, "22000", "x" * 40000),
+        lambda: lib.create_virtual_table(INVALID, "CREATE VIRTUAL TABLE t (x INTEGER)", print),
+        lambda: lib.set_column(INVALID, 1, lib.SQL_BIGINT, 1),
+        lambda: lib.add_row(INVALID),
+        lambda: lib.end_table(INVALID),
     ],
 )
 def test_invalid_handle(call):
@@ -143,6 +163,39 @@ def test_bad_parameters(conn, param, error):
     lib.prepare(stmt, "VALUES CAST(? AS VARCHAR(10))")
     with pytest.raises(error):
         lib.execute(stmt, (param,))
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda: lib.set_result(INVALID, lib.SQL_BIGINT, "x"),
+        lambda: lib.set_column(INVALID, 1, lib.SQL_DOUBLE, "x"),
+    ],
+)
+def test_bad_values(call):
+    with pytest.raises(TypeError):
+        call()
+
+
+def test_routine_raises(conn, monkeypatch):
+    """A custom function or virtual table that raises an exception (rather
+    than returning False after it sets the error) is printed as unraisable,
+    and the statement fails with 38000."""
+
+    unraisable = []
+    monkeypatch.setattr(sys, "unraisablehook", unraisable.append)
+
+    def fail(handle, n):
+        raise ValueError("nope")
+
+    lib.create_function(conn._dbc,
+                        "CREATE FUNCTION f() RETURNS INTEGER LANGUAGE C NO SQL EXTERNAL", fail)
+    lib.create_virtual_table(conn._dbc, "CREATE VIRTUAL TABLE t (x INTEGER)", fail)
+    for query in ["VALUES f()", "SELECT * FROM t"]:
+        with pytest.raises(vsql.DatabaseError) as e:
+            lib.exec_direct(statement(conn), query)
+        assert e.value.sqlstate == "38000"
+    assert [str(u.exc_value) for u in unraisable] == ["nope", "nope"]
 
 
 def test_long_names(conn):

@@ -17,6 +17,14 @@
 // record (diagnostics). When a statement completes with a warning
 // (SQL_SUCCESS_WITH_INFO), the function given to set_warning_handler is called
 // with the SQLSTATE and message of each record.
+//
+// A custom function (create_function) or virtual table (create_virtual_table)
+// is a Python callable, which libvsql calls (through call_function or
+// read_table) on the thread that's running the statement, so it takes the GIL
+// back while it runs. It uses the VSQLHFUNC or VSQLHTABLE it's given with
+// get_argument, set_result, set_column and so on, which don't have
+// diagnostics: when one of them fails, libvsql keeps the exception condition
+// for the statement to fail with, and the function raises RoutineError.
 
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
@@ -26,16 +34,26 @@
 
 #include "libvsql.h"
 
-// Py_NewRef is new in Python 3.10.
+// Py_NewRef and PyModule_AddObjectRef are new in Python 3.10.
 #if PY_VERSION_HEX < 0x030A0000
 static inline PyObject *Py_NewRef(PyObject *o) {
   Py_INCREF(o);
   return o;
 }
+
+static int PyModule_AddObjectRef(PyObject *m, const char *name, PyObject *value) {
+  Py_INCREF(value);
+  if (PyModule_AddObject(m, name, value) < 0) {
+    Py_DECREF(value);
+    return -1;
+  }
+  return 0;
+}
 #endif
 
 static PyObject *error_factory = NULL;
 static PyObject *warning_handler = NULL;
+static PyObject *routine_error = NULL;
 
 // read_records returns a list of (sqlstate, message) for each diagnostic
 // record of the last routine called with the handle, or NULL with an
@@ -488,11 +506,53 @@ typedef union {
   SQLDOUBLE d;
 } number;
 
+// host_value is the Value (pointer), BufferLength and StrLen_or_Ind of a value
+// for SQLBindParameter (or VSQLSetResult and VSQLSetColumn), which is None,
+// an int (SQL_BIGINT, kept in num), a float (SQL_DOUBLE, kept in num), UTF-8
+// bytes (SQL_CHAR) or the octets of a binary string (SQL_BINARY). The bytes
+// must stay alive until the routine has read them. It returns -1 with an
+// exception if the value isn't of value_type.
+static int host_value(int value_type, PyObject *value, number *num, SQLPOINTER *pointer,
+                      SQLINTEGER *buffer_length, SQLINTEGER *ind) {
+  *pointer = NULL;
+  *buffer_length = 0;
+  *ind = 0;
+  if (value == Py_None) {
+    *ind = SQL_NULL_DATA;
+  } else if (value_type == SQL_BIGINT) {
+    num->i = PyLong_AsLongLong(value);
+    if (num->i == -1 && PyErr_Occurred()) {
+      return -1;
+    }
+    *pointer = &num->i;
+    *buffer_length = sizeof(SQLBIGINT);
+  } else if (value_type == SQL_DOUBLE) {
+    num->d = PyFloat_AsDouble(value);
+    if (num->d == -1.0 && PyErr_Occurred()) {
+      return -1;
+    }
+    *pointer = &num->d;
+    *buffer_length = sizeof(SQLDOUBLE);
+  } else {
+    char *s;
+    Py_ssize_t length;
+    if (PyBytes_AsStringAndSize(value, &s, &length) < 0) {
+      return -1;
+    }
+    *pointer = s;
+    *buffer_length = (SQLINTEGER)length + 1;
+    // A length must be greater than zero, so an empty string or binary string
+    // (which is null terminated, like all bytes) is SQL_NTS.
+    *ind = length ? (SQLINTEGER)length : SQL_NTS;
+  }
+
+  return 0;
+}
+
 // execute(stmt, params) executes the prepared statement with the parameters,
 // which are bound for this execution only. Each parameter is a tuple of
 // (value_type, parameter_type, column_size, decimal_digits, value), where the
-// value is None, an int (SQL_BIGINT), a float (SQL_DOUBLE), UTF-8 bytes
-// (SQL_CHAR) or the octets of a binary string (SQL_BINARY).
+// value is one of the values of host_value.
 static PyObject *execute(PyObject *self, PyObject *args) {
   SQLINTEGER stmt;
   PyObject *params;
@@ -520,38 +580,11 @@ static PyObject *execute(PyObject *self, PyObject *args) {
       goto done;
     }
 
-    SQLPOINTER pointer = NULL;
-    SQLINTEGER buffer_length = 0;
-    if (value == Py_None) {
-      inds[i] = SQL_NULL_DATA;
-    } else if (value_type == SQL_BIGINT) {
-      numbers[i].i = PyLong_AsLongLong(value);
-      if (numbers[i].i == -1 && PyErr_Occurred()) {
-        goto done;
-      }
-      pointer = &numbers[i].i;
-      buffer_length = sizeof(SQLBIGINT);
-    } else if (value_type == SQL_DOUBLE) {
-      numbers[i].d = PyFloat_AsDouble(value);
-      if (numbers[i].d == -1.0 && PyErr_Occurred()) {
-        goto done;
-      }
-      pointer = &numbers[i].d;
-      buffer_length = sizeof(SQLDOUBLE);
-    } else {
-      // The bytes (or the octets of a binary string) are kept alive by params
-      // until SQLExecute returns.
-      char *s;
-      Py_ssize_t length;
-      if (PyBytes_AsStringAndSize(value, &s, &length) < 0) {
-        goto done;
-      }
-      pointer = s;
-      buffer_length = (SQLINTEGER)length + 1;
-      // A length must be greater than zero (otherwise it's 07001), so an
-      // empty string or binary string (which is null terminated, like all
-      // bytes) is SQL_NTS.
-      inds[i] = length ? (SQLINTEGER)length : SQL_NTS;
+    // The bytes are kept alive by params until SQLExecute returns.
+    SQLPOINTER pointer;
+    SQLINTEGER buffer_length;
+    if (host_value(value_type, value, &numbers[i], &pointer, &buffer_length, &inds[i]) < 0) {
+      goto done;
     }
 
     Py_BEGIN_ALLOW_THREADS
@@ -689,19 +722,53 @@ static PyObject *close_cursor(PyObject *self, PyObject *args) {
   Py_RETURN_NONE;
 }
 
-// get_string reads a column as SQL_CHAR. A string that doesn't fit in the
-// buffer is read in pieces, into a buffer that's the size of the rest of it.
-static PyObject *get_string(SQLINTEGER stmt, SQLSMALLINT n) {
+// A value_source is where a value is read from: a column of a statement
+// (SQLGetData), or an argument of a function call (VSQLGetArgument), which take
+// the same arguments.
+typedef struct {
+  SQLRETURN (*get)(SQLINTEGER, SQLSMALLINT, SQLSMALLINT, SQLPOINTER, SQLINTEGER, SQLINTEGER *);
+  SQLINTEGER handle;
+  int is_call;
+} value_source;
+
+// check_routine is check for a routine with a VSQLHFUNC or VSQLHTABLE, which
+// don't have diagnostics (see the top of this file).
+static int check_routine(SQLRETURN rc) {
+  if (rc == SQL_SUCCESS || rc == SQL_SUCCESS_WITH_INFO) {
+    return 0;
+  }
+  if (rc == SQL_INVALID_HANDLE) {
+    raise_error("HY000", "invalid handle", -1);
+  } else {
+    PyErr_SetString(routine_error, "the routine failed");
+  }
+  return -1;
+}
+
+// get_data reads a value from the source.
+static int get_data(const value_source *src, SQLSMALLINT n, SQLSMALLINT type, SQLPOINTER buf,
+                    SQLINTEGER size, SQLINTEGER *ind, SQLRETURN *rc) {
+  Py_BEGIN_ALLOW_THREADS
+  *rc = src->get(src->handle, n, type, buf, size, ind);
+  Py_END_ALLOW_THREADS
+  if (src->is_call) {
+    return check_routine(*rc);
+  }
+  return check(*rc, SQL_HANDLE_STMT, src->handle);
+}
+
+// get_string reads a value as SQL_CHAR. A string that doesn't fit in the
+// buffer is read again into a buffer that's big enough: SQLGetData reads the
+// rest of it (after the piece that was read), and VSQLGetArgument reads all of
+// it.
+static PyObject *get_string(const value_source *src, SQLSMALLINT n) {
   char small[256];
   char *buf = small, *large = NULL;
   SQLINTEGER size = sizeof(small), ind = 0;
   size_t length = 0;
   for (;;) {
     SQLRETURN rc;
-    Py_BEGIN_ALLOW_THREADS
-    rc = SQLGetData(stmt, n, SQL_CHAR, buf + length, size - (SQLINTEGER)length, &ind);
-    Py_END_ALLOW_THREADS
-    if (check(rc, SQL_HANDLE_STMT, stmt) < 0) {
+    if (get_data(src, n, SQL_CHAR, buf + length, size - (SQLINTEGER)length, &ind, &rc) < 0) {
       PyMem_Free(large);
       return NULL;
     }
@@ -714,7 +781,7 @@ static PyObject *get_string(SQLINTEGER stmt, SQLSMALLINT n) {
     // null terminated piece of it. The piece is the whole buffer, since the
     // string can have a NUL in it.
     if (rc == SQL_SUCCESS_WITH_INFO && ind >= size - (SQLINTEGER)length) {
-      size_t piece = (size_t)size - length - 1;
+      size_t piece = src->is_call ? 0 : (size_t)size - length - 1;
       size_t new_size = length + piece + (size_t)ind + 1;
       char *grown = PyMem_Malloc(new_size);
       if (grown == NULL) {
@@ -741,10 +808,10 @@ static PyObject *get_string(SQLINTEGER stmt, SQLSMALLINT n) {
   }
 }
 
-// get_binary reads a column as SQL_BINARY, in pieces like get_string. The
-// octets aren't null terminated, and the length of the rest of the value
-// (ind) includes the piece that was read.
-static PyObject *get_binary(SQLINTEGER stmt, SQLSMALLINT n) {
+// get_binary reads a value as SQL_BINARY, like get_string. The octets aren't
+// null terminated, and the length of the rest of the value (ind) includes the
+// piece that was read.
+static PyObject *get_binary(const value_source *src, SQLSMALLINT n) {
   char small[256];
   char *buf = small, *large = NULL;
   SQLINTEGER size = sizeof(small), ind = 0;
@@ -752,10 +819,7 @@ static PyObject *get_binary(SQLINTEGER stmt, SQLSMALLINT n) {
   for (;;) {
     SQLINTEGER available = size - (SQLINTEGER)length;
     SQLRETURN rc;
-    Py_BEGIN_ALLOW_THREADS
-    rc = SQLGetData(stmt, n, SQL_BINARY, buf + length, available, &ind);
-    Py_END_ALLOW_THREADS
-    if (check(rc, SQL_HANDLE_STMT, stmt) < 0) {
+    if (get_data(src, n, SQL_BINARY, buf + length, available, &ind, &rc) < 0) {
       PyMem_Free(large);
       return NULL;
     }
@@ -766,16 +830,17 @@ static PyObject *get_binary(SQLINTEGER stmt, SQLSMALLINT n) {
 
     // The rest of the value (ind) didn't fit, so the buffer is full.
     if (rc == SQL_SUCCESS_WITH_INFO && ind > available) {
+      size_t piece = src->is_call ? 0 : (size_t)available;
       size_t new_size = length + (size_t)ind;
       char *grown = PyMem_Malloc(new_size);
       if (grown == NULL) {
         PyMem_Free(large);
         return PyErr_NoMemory();
       }
-      memcpy(grown, buf, length + (size_t)available);
+      memcpy(grown, buf, length + piece);
       PyMem_Free(large);
       buf = large = grown;
-      length += (size_t)available;
+      length += piece;
       size = (SQLINTEGER)new_size;
       continue;
     }
@@ -786,11 +851,45 @@ static PyObject *get_binary(SQLINTEGER stmt, SQLSMALLINT n) {
   }
 }
 
+// get_value reads value n of the source as a kind: 'i' (SQL_BIGINT), 'd'
+// (SQL_DOUBLE), 'r' (SQL_REAL), 'b' (SQL_BINARY, as bytes) or 's' (SQL_CHAR).
+// A NULL is None.
+static PyObject *get_value(const value_source *src, SQLSMALLINT n, char kind) {
+  SQLINTEGER ind = 0;
+  SQLRETURN rc;
+  switch (kind) {
+  case 'i': {
+    SQLBIGINT v = 0;
+    if (get_data(src, n, SQL_BIGINT, &v, sizeof(v), &ind, &rc) < 0) {
+      return NULL;
+    }
+    return ind == SQL_NULL_DATA ? Py_NewRef(Py_None) : PyLong_FromLongLong(v);
+  }
+  case 'd': {
+    SQLDOUBLE v = 0;
+    if (get_data(src, n, SQL_DOUBLE, &v, sizeof(v), &ind, &rc) < 0) {
+      return NULL;
+    }
+    return ind == SQL_NULL_DATA ? Py_NewRef(Py_None) : PyFloat_FromDouble(v);
+  }
+  case 'r': {
+    SQLREAL v = 0;
+    if (get_data(src, n, SQL_REAL, &v, sizeof(v), &ind, &rc) < 0) {
+      return NULL;
+    }
+    return ind == SQL_NULL_DATA ? Py_NewRef(Py_None) : PyFloat_FromDouble(v);
+  }
+  case 'b':
+    return get_binary(src, n);
+  default:
+    return get_string(src, n);
+  }
+}
+
 // fetch_row(stmt, kinds[, orientation, offset]) -> tuple or None fetches the
 // next row (or the row of a FetchOrientation and FetchOffset for
-// SQLFetchScroll), it's None when there isn't a row there. kinds has a character for how each column is read: 'i'
-// (SQL_BIGINT), 'd' (SQL_DOUBLE), 'r' (SQL_REAL), 'b' (SQL_BINARY, as bytes)
-// or 's' (SQL_CHAR). A NULL is None.
+// SQLFetchScroll), it's None when there isn't a row there. kinds has a
+// character for how each column is read (see get_value).
 static PyObject *fetch_row(PyObject *self, PyObject *args) {
   SQLINTEGER stmt;
   const char *kinds;
@@ -821,48 +920,9 @@ static PyObject *fetch_row(PyObject *self, PyObject *args) {
     return NULL;
   }
 
+  value_source src = {SQLGetData, stmt, 0};
   for (Py_ssize_t i = 0; i < n; i++) {
-    SQLSMALLINT column = (SQLSMALLINT)(i + 1);
-    SQLINTEGER ind = 0;
-    PyObject *value = NULL;
-    switch (kinds[i]) {
-    case 'i': {
-      SQLBIGINT v = 0;
-      Py_BEGIN_ALLOW_THREADS
-      rc = SQLGetData(stmt, column, SQL_BIGINT, &v, sizeof(v), &ind);
-      Py_END_ALLOW_THREADS
-      if (check(rc, SQL_HANDLE_STMT, stmt) == 0) {
-        value = ind == SQL_NULL_DATA ? Py_NewRef(Py_None) : PyLong_FromLongLong(v);
-      }
-      break;
-    }
-    case 'd': {
-      SQLDOUBLE v = 0;
-      Py_BEGIN_ALLOW_THREADS
-      rc = SQLGetData(stmt, column, SQL_DOUBLE, &v, sizeof(v), &ind);
-      Py_END_ALLOW_THREADS
-      if (check(rc, SQL_HANDLE_STMT, stmt) == 0) {
-        value = ind == SQL_NULL_DATA ? Py_NewRef(Py_None) : PyFloat_FromDouble(v);
-      }
-      break;
-    }
-    case 'r': {
-      SQLREAL v = 0;
-      Py_BEGIN_ALLOW_THREADS
-      rc = SQLGetData(stmt, column, SQL_REAL, &v, sizeof(v), &ind);
-      Py_END_ALLOW_THREADS
-      if (check(rc, SQL_HANDLE_STMT, stmt) == 0) {
-        value = ind == SQL_NULL_DATA ? Py_NewRef(Py_None) : PyFloat_FromDouble(v);
-      }
-      break;
-    }
-    case 'b':
-      value = get_binary(stmt, column);
-      break;
-    default:
-      value = get_string(stmt, column);
-      break;
-    }
+    PyObject *value = get_value(&src, (SQLSMALLINT)(i + 1), kinds[i]);
     if (value == NULL) {
       Py_DECREF(row);
       return NULL;
@@ -871,6 +931,223 @@ static PyObject *fetch_row(PyObject *self, PyObject *args) {
   }
 
   return row;
+}
+
+// call_python calls the Python callable of a custom function or virtual table
+// with (handle, n), with the GIL. It returns True for SQL_SUCCESS, otherwise
+// False (after it has set an error). The Python code catches every exception,
+// so one that it raises (such as when it runs out of memory) is printed as
+// unraisable, and the statement fails with 38000 (external routine
+// exception).
+static SQLRETURN call_python(PyObject *callable, SQLINTEGER handle, long n) {
+  PyGILState_STATE gil = PyGILState_Ensure();
+  SQLRETURN rc = SQL_ERROR;
+  PyObject *result = PyObject_CallFunction(callable, "il", (int)handle, n);
+  if (result == NULL) {
+    PyErr_WriteUnraisable(callable);
+  } else if (result == Py_True) {
+    rc = SQL_SUCCESS;
+  }
+  Py_XDECREF(result);
+  PyGILState_Release(gil);
+
+  return rc;
+}
+
+// call_function is the VSQLFUNCTION of every custom function, which calls the
+// Python callable (UserData) with (call, argument_count).
+static SQLRETURN call_function(VSQLHFUNC call, SQLSMALLINT argument_count, SQLPOINTER user_data) {
+  return call_python((PyObject *)user_data, call, argument_count);
+}
+
+// read_table is the VSQLTABLEFUNCTION of every virtual table, which calls the
+// Python callable (UserData) with (table, batch).
+static SQLRETURN read_table(VSQLHTABLE table, SQLINTEGER batch, SQLPOINTER user_data) {
+  return call_python((PyObject *)user_data, table, batch);
+}
+
+// create_function(dbc, create_function, callable) registers a custom
+// function from a CREATE FUNCTION statement, which calls callable(call,
+// argument_count). callable must be kept alive until the connection is
+// disconnected.
+static PyObject *create_function(PyObject *self, PyObject *args) {
+  SQLINTEGER dbc;
+  const char *statement;
+  Py_ssize_t length;
+  PyObject *callable;
+  if (!PyArg_ParseTuple(args, "is#O", &dbc, &statement, &length, &callable)) {
+    return NULL;
+  }
+
+  CALL(SQL_HANDLE_DBC, dbc,
+       VSQLCreateFunction(dbc, (SQLCHAR *)statement, (SQLSMALLINT)length, call_function,
+                          (SQLPOINTER)callable));
+  Py_RETURN_NONE;
+}
+
+// get_argument(call, n, kind) -> value gets argument n (from 1) of a function
+// call as a kind (see get_value).
+static PyObject *get_argument(PyObject *self, PyObject *args) {
+  SQLINTEGER call;
+  int n, kind;
+  if (!PyArg_ParseTuple(args, "iiC", &call, &n, &kind)) {
+    return NULL;
+  }
+
+  value_source src = {VSQLGetArgument, call, 1};
+  return get_value(&src, (SQLSMALLINT)n, (char)kind);
+}
+
+// describe_argument(call, n) -> (data_type, argument_size, decimal_digits)
+// describes the type of parameter n (from 1) of a function call.
+static PyObject *describe_argument(PyObject *self, PyObject *args) {
+  SQLINTEGER call;
+  int n;
+  if (!PyArg_ParseTuple(args, "ii", &call, &n)) {
+    return NULL;
+  }
+
+  SQLSMALLINT data_type = 0, decimal_digits = 0;
+  SQLINTEGER argument_size = 0;
+  SQLRETURN rc;
+  Py_BEGIN_ALLOW_THREADS
+  rc = VSQLDescribeArgument(call, (SQLSMALLINT)n, &data_type, &argument_size, &decimal_digits);
+  Py_END_ALLOW_THREADS
+  if (check_routine(rc) < 0) {
+    return NULL;
+  }
+  return Py_BuildValue("(iii)", data_type, argument_size, decimal_digits);
+}
+
+// set_result(call, value_type, value) sets the result of a function call to
+// one of the values of host_value.
+static PyObject *set_result(PyObject *self, PyObject *args) {
+  SQLINTEGER call;
+  int value_type;
+  PyObject *value;
+  if (!PyArg_ParseTuple(args, "iiO", &call, &value_type, &value)) {
+    return NULL;
+  }
+
+  number num;
+  SQLPOINTER pointer;
+  SQLINTEGER buffer_length, ind;
+  if (host_value(value_type, value, &num, &pointer, &buffer_length, &ind) < 0) {
+    return NULL;
+  }
+  SQLRETURN rc;
+  Py_BEGIN_ALLOW_THREADS
+  rc = VSQLSetResult(call, (SQLSMALLINT)value_type, pointer, ind);
+  Py_END_ALLOW_THREADS
+  if (check_routine(rc) < 0) {
+    return NULL;
+  }
+  Py_RETURN_NONE;
+}
+
+// set_error(handle, sqlstate, message) sets the exception condition of a
+// function call or a virtual table read.
+static PyObject *set_error(PyObject *self, PyObject *args) {
+  SQLINTEGER handle;
+  const char *sqlstate, *message;
+  Py_ssize_t length;
+  if (!PyArg_ParseTuple(args, "iss#", &handle, &sqlstate, &message, &length)) {
+    return NULL;
+  }
+
+  // TextLength is a SQLSMALLINT, and the message must fit in a buffer of
+  // that size when it's read (with a null terminator), so a longer message
+  // is cut short.
+  if (length > 32766) {
+    length = 32766;
+  }
+  SQLRETURN rc;
+  Py_BEGIN_ALLOW_THREADS
+  rc = VSQLSetError(handle, (SQLCHAR *)sqlstate, (SQLCHAR *)message, (SQLSMALLINT)length);
+  Py_END_ALLOW_THREADS
+  if (check_routine(rc) < 0) {
+    return NULL;
+  }
+  Py_RETURN_NONE;
+}
+
+// create_virtual_table(dbc, create_table, callable) registers a virtual
+// table, which calls callable(table, batch) each time it's read until
+// end_table is called. callable must be kept alive until the connection is
+// disconnected.
+static PyObject *create_virtual_table(PyObject *self, PyObject *args) {
+  SQLINTEGER dbc;
+  const char *create_table;
+  Py_ssize_t length;
+  PyObject *callable;
+  if (!PyArg_ParseTuple(args, "is#O", &dbc, &create_table, &length, &callable)) {
+    return NULL;
+  }
+
+  CALL(SQL_HANDLE_DBC, dbc,
+       VSQLCreateVirtualTable(dbc, (SQLCHAR *)create_table, (SQLSMALLINT)length, read_table,
+                              (SQLPOINTER)callable));
+  Py_RETURN_NONE;
+}
+
+// set_column(table, n, value_type, value) sets column n (from 1) of the row
+// that's being built to one of the values of host_value.
+static PyObject *set_column(PyObject *self, PyObject *args) {
+  SQLINTEGER table;
+  int n, value_type;
+  PyObject *value;
+  if (!PyArg_ParseTuple(args, "iiiO", &table, &n, &value_type, &value)) {
+    return NULL;
+  }
+
+  number num;
+  SQLPOINTER pointer;
+  SQLINTEGER buffer_length, ind;
+  if (host_value(value_type, value, &num, &pointer, &buffer_length, &ind) < 0) {
+    return NULL;
+  }
+  SQLRETURN rc;
+  Py_BEGIN_ALLOW_THREADS
+  rc = VSQLSetColumn(table, (SQLSMALLINT)n, (SQLSMALLINT)value_type, pointer, ind);
+  Py_END_ALLOW_THREADS
+  if (check_routine(rc) < 0) {
+    return NULL;
+  }
+  Py_RETURN_NONE;
+}
+
+// add_row(table) adds the row that's being built to the table.
+static PyObject *add_row(PyObject *self, PyObject *args) {
+  SQLINTEGER table;
+  if (!PyArg_ParseTuple(args, "i", &table)) {
+    return NULL;
+  }
+
+  SQLRETURN rc;
+  Py_BEGIN_ALLOW_THREADS
+  rc = VSQLAddRow(table);
+  Py_END_ALLOW_THREADS
+  if (check_routine(rc) < 0) {
+    return NULL;
+  }
+  Py_RETURN_NONE;
+}
+
+// end_table(table) ends the read of the table.
+static PyObject *end_table(PyObject *self, PyObject *args) {
+  SQLINTEGER table;
+  if (!PyArg_ParseTuple(args, "i", &table)) {
+    return NULL;
+  }
+
+  SQLRETURN rc;
+  Py_BEGIN_ALLOW_THREADS
+  rc = VSQLEndTable(table);
+  Py_END_ALLOW_THREADS
+  if (check_routine(rc) < 0) {
+    return NULL;
+  }
+  Py_RETURN_NONE;
 }
 
 static PyMethodDef methods[] = {
@@ -897,6 +1174,15 @@ static PyMethodDef methods[] = {
     {"close_cursor", close_cursor, METH_VARARGS, NULL},
     {"set_scrollable", set_scrollable, METH_VARARGS, NULL},
     {"fetch_row", fetch_row, METH_VARARGS, NULL},
+    {"create_function", create_function, METH_VARARGS, NULL},
+    {"describe_argument", describe_argument, METH_VARARGS, NULL},
+    {"get_argument", get_argument, METH_VARARGS, NULL},
+    {"set_result", set_result, METH_VARARGS, NULL},
+    {"set_error", set_error, METH_VARARGS, NULL},
+    {"create_virtual_table", create_virtual_table, METH_VARARGS, NULL},
+    {"set_column", set_column, METH_VARARGS, NULL},
+    {"add_row", add_row, METH_VARARGS, NULL},
+    {"end_table", end_table, METH_VARARGS, NULL},
     {NULL, NULL, 0, NULL},
 };
 
@@ -990,6 +1276,15 @@ static const struct {
 };
 
 static int exec_module(PyObject *m) {
+  // RoutineError is raised when a routine with a VSQLHFUNC or VSQLHTABLE
+  // fails (see the top of this file).
+  if (routine_error == NULL) {
+    routine_error = PyErr_NewException("vsql._libvsql.RoutineError", NULL, NULL);
+  }
+  if (routine_error == NULL || PyModule_AddObjectRef(m, "RoutineError", routine_error) < 0) {
+    return -1;
+  }
+
   for (int i = 0; constants[i].name != NULL; i++) {
     if (PyModule_AddIntConstant(m, constants[i].name, constants[i].value) < 0) {
       return -1;

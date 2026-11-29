@@ -4,7 +4,7 @@ import builtins
 import datetime
 import decimal
 import os
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from types import TracebackType
 from typing import Any, Literal, Optional, Union
 
@@ -135,6 +135,10 @@ class Connection:
     def commit(self) -> None: ...
     def rollback(self) -> None: ...
     def rollback_to_savepoint(self, name: str) -> None: ...
+    def create_function(self, create_function: str, func: Callable[..., _Parameter]) -> None: ...
+    def create_virtual_table(
+        self, create_table: str, rows: Callable[[], Iterable[Sequence[_Parameter]]]
+    ) -> None: ...
     def cursor(self, scrollable: bool = False) -> Cursor: ...
     def execute(
         self, operation: str, parameters: Optional[Sequence[_Parameter]] = None

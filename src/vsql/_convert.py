@@ -156,6 +156,26 @@ def to_param(value):
     raise ProgrammingError(f"unsupported type {type(value).__name__}")
 
 
+def for_type(value, type_name):
+    """A datetime value for a result or column of a datetime type (such as
+    "DATE", from describing it), since vsql can't cast the string of one
+    kind of datetime to another: a datetime.datetime is its date or time for
+    a DATE or TIME, and a datetime.date is midnight for a TIMESTAMP. Any
+    other value is the same."""
+
+    if isinstance(value, datetime.datetime):
+        if type_name == "DATE":
+            return value.date()
+        if type_name == "TIME":
+            return value.time()
+        if type_name == "TIME WITH TIME ZONE":
+            return value.timetz()
+    elif isinstance(value, datetime.date) and type_name.startswith("TIMESTAMP"):
+        return datetime.datetime.combine(value, datetime.time())
+
+    return value
+
+
 def _numeric(s, scale):
     """A NUMERIC with the precision of the digits in s. vsql counts at least one
     digit before the decimal point (so 0.25 is NUMERIC(3, 2))."""
