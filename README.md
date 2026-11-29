@@ -59,16 +59,38 @@ conn = vsql.connect("test.vsql", isolation_level="SERIALIZABLE", read_only=False
 `isolation_level` is `"READ COMMITTED"` (the default), `"SERIALIZABLE"`,
 `"REPEATABLE READ"` (which vsql runs as `SERIALIZABLE`) or
 `"READ UNCOMMITTED"` (which vsql runs as `READ COMMITTED`, and is always read
-only), in any case. `read_only=True` starts `READ ONLY` transactions, where a
-change is `25006`. They're for the transactions that the driver starts when
-autocommit is off.
+only), in any case. It's the isolation level of the transactions that the
+driver starts when autocommit is off, and of each statement when it's on.
+`read_only=True` starts `READ ONLY` transactions, where a change is `25006`.
 
 vsql's own default is `SERIALIZABLE`, but a `SERIALIZABLE` transaction waits
-for the other transactions on the same file to finish (for up to 5 seconds,
-then it's `40001`). With autocommit off, a connection is in a transaction from
-its first statement until it commits or rolls back, so the driver's default is
-`READ COMMITTED` instead, which only fails (`40001`) when two transactions
-change the same row.
+for the other transactions on the same file to finish (for up to 5 seconds by
+default, see `lock_timeout`, then it's `40001`). With autocommit off, a
+connection is in a transaction from its first statement until it commits or
+rolls back, so the driver's default is `READ COMMITTED` instead, which only
+fails (`40001`) when two transactions change the same row.
+
+`"READ UNCOMMITTED"` can't create a new file or open `:memory:` yet (`08001`,
+[vsql#1947](https://github.com/elliotchance/vsql/issues/1947)).
+
+### Connection options
+
+vsql's connection options are keyword arguments of `vsql.connect`:
+
+```python
+conn = vsql.connect("test.vsql", lock_timeout=1, cache_size=10000)
+```
+
+| Option | | vsql's default |
+|---|---|---|
+| `lock_timeout` | How long (in seconds, or a `datetime.timedelta`) a `SERIALIZABLE` transaction waits for another connection before `40001`. `0` doesn't wait. | 5 seconds |
+| `create_index_timeout` | How long `CREATE INDEX` waits before `55P03`. | 60 seconds |
+| `cache_size` | The number of pages of the file that are kept in memory. `0` keeps none. | 2000 |
+| `page_size` | The size of a page (17 to 65535 octets) of a new file or `:memory:`. | 4096 |
+| `full_fsync` | `True` to sync with `F_FULLFSYNC` on macOS. | `False` |
+
+An option that isn't given (or is `None`) is vsql's default. A value that vsql
+doesn't allow, such as a negative timeout, is an `InterfaceError` (`HY024`).
 
 ### Statements
 

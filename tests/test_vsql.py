@@ -762,9 +762,9 @@ def test_concurrency(path):
     errors = []
 
     def retry(f):
-        # Each statement is its own SERIALIZABLE transaction (vsql's default
-        # with autocommit on), which waits for the others for up to 5 seconds,
-        # and that isn't always enough on a slow runner.
+        # Each statement is its own transaction, which can wait for the others
+        # (for up to 5 seconds), and that isn't always enough on a slow
+        # runner.
         while True:
             try:
                 return f()
