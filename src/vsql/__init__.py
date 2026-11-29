@@ -132,20 +132,49 @@ def _set_thread_stack_size(host_type):
 _set_thread_stack_size(sysconfig.get_config_var("HOST_GNU_TYPE"))
 
 
-def connect(database, autocommit=False, isolation_level="READ COMMITTED", read_only=False):
+def connect(database, autocommit=False, isolation_level="READ COMMITTED", read_only=False, *,
+            lock_timeout=None, create_index_timeout=None, cache_size=None, page_size=None,
+            full_fsync=None):
     """Opens a connection to a database file (which is created if it doesn't
     exist) or ":memory:".
 
     isolation_level ("READ UNCOMMITTED", "READ COMMITTED", "REPEATABLE READ"
-    or "SERIALIZABLE", in any case) and read_only are for the transactions
-    that are started when autocommit is off. vsql runs READ UNCOMMITTED as
-    READ COMMITTED, and REPEATABLE READ as SERIALIZABLE. A READ UNCOMMITTED
-    transaction is always read only. The default is READ COMMITTED, rather
-    than vsql's SERIALIZABLE, since a SERIALIZABLE transaction waits for the
-    other transactions on the file to finish.
+    or "SERIALIZABLE", in any case) is the isolation level of the transactions
+    that are started when autocommit is off, and of each statement when it's
+    on. vsql runs READ UNCOMMITTED as READ COMMITTED, and REPEATABLE READ as
+    SERIALIZABLE. READ UNCOMMITTED is always read only (and, because of
+    https://github.com/elliotchance/vsql/issues/1947, it can't create a new
+    file or open ":memory:"). The default is READ COMMITTED, rather than
+    vsql's SERIALIZABLE, since a SERIALIZABLE transaction waits for the other
+    transactions on the file to finish. read_only is for the transactions
+    that are started when autocommit is off.
+
+    The other options are vsql's, and they're vsql's defaults when they're
+    None:
+
+        lock_timeout
+            how long (in seconds, or a datetime.timedelta) a SERIALIZABLE
+            transaction waits for another connection before it fails with
+            40001 (5 seconds). 0 doesn't wait.
+        create_index_timeout
+            how long CREATE INDEX waits before it fails with 55P03 (60
+            seconds)
+        cache_size
+            the number of pages of the file that are kept in memory (2000).
+            0 keeps none.
+        page_size
+            the size of a page (17 to 65535 octets) of a new file or
+            ":memory:" (4096)
+        full_fsync
+            True to sync with F_FULLFSYNC on macOS (False)
+
+    A value that vsql doesn't allow (such as a negative timeout) is an
+    InterfaceError (HY024).
     """
 
-    return Connection(database, autocommit, isolation_level, read_only)
+    return Connection(database, autocommit, isolation_level, read_only,
+                      lock_timeout=lock_timeout, create_index_timeout=create_index_timeout,
+                      cache_size=cache_size, page_size=page_size, full_fsync=full_fsync)
 
 
 Date = datetime.date

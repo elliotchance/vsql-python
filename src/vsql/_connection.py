@@ -1,3 +1,4 @@
+import datetime
 import os
 import weakref
 
@@ -22,7 +23,8 @@ class Connection:
     """
 
     def __init__(self, database, autocommit=False, isolation_level="READ COMMITTED",
-                 read_only=False):
+                 read_only=False, *, lock_timeout=None, create_index_timeout=None,
+                 cache_size=None, page_size=None, full_fsync=None):
         level = isolation_level.upper() if isinstance(isolation_level, str) else None
         try:
             self._isolation_level = _isolation_levels[level]
@@ -37,10 +39,30 @@ class Connection:
         self._cursors = weakref.WeakSet()
         self._dbc = None
 
+        # The connection options are set before connecting (see "Connection
+        # options" in libvsql.h). An option that's None isn't set, so it's
+        # vsql's default. The isolation level is also the default of the
+        # statements outside a transaction (when autocommit is on).
+        options = [(lib.SQL_ATTR_VSQL_ISOLATION_LEVEL, self._isolation_level)]
+        if lock_timeout is not None:
+            options.append((lib.SQL_ATTR_VSQL_LOCK_TIMEOUT, _milliseconds(lock_timeout)))
+        if create_index_timeout is not None:
+            options.append((lib.SQL_ATTR_VSQL_CREATE_INDEX_TIMEOUT,
+                            _milliseconds(create_index_timeout)))
+        if cache_size is not None:
+            options.append((lib.SQL_ATTR_VSQL_CACHE_SIZE, cache_size))
+        if page_size is not None:
+            options.append((lib.SQL_ATTR_VSQL_PAGE_SIZE, page_size))
+        if full_fsync is not None:
+            options.append((lib.SQL_ATTR_VSQL_FULL_FSYNC,
+                            lib.SQL_TRUE if full_fsync else lib.SQL_FALSE))
+
         self._env = lib.alloc_handle(lib.SQL_HANDLE_ENV, lib.SQL_NULL_HANDLE)
         try:
             dbc = lib.alloc_handle(lib.SQL_HANDLE_DBC, self._env)
             try:
+                for attribute, value in options:
+                    lib.set_connect_attr(dbc, attribute, value)
                 lib.connect(dbc, os.fspath(database))
             except BaseException:
                 lib.free_handle(lib.SQL_HANDLE_DBC, dbc)
@@ -472,6 +494,16 @@ class Cursor:
             self.close()
         except Exception:
             pass
+
+
+def _milliseconds(timeout):
+    """A timeout in seconds (an int or float) or a datetime.timedelta, as a
+    whole number of milliseconds."""
+
+    if isinstance(timeout, datetime.timedelta):
+        timeout = timeout.total_seconds()
+
+    return round(timeout * 1000)
 
 
 # The PEP 249 description of a column: (name, type_code, display_size,

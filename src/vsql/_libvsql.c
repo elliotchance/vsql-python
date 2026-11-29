@@ -361,6 +361,19 @@ static PyObject *set_autocommit(PyObject *self, PyObject *args) {
   Py_RETURN_NONE;
 }
 
+// set_connect_attr(dbc, attribute, value) sets an SQLINTEGER connection
+// attribute, such as one of the SQL_ATTR_VSQL_* options (which must be set
+// before connecting). libvsql reads the value before it returns.
+static PyObject *set_connect_attr(PyObject *self, PyObject *args) {
+  SQLINTEGER dbc, attribute, value;
+  if (!PyArg_ParseTuple(args, "iii", &dbc, &attribute, &value)) {
+    return NULL;
+  }
+
+  CALL(SQL_HANDLE_DBC, dbc, SQLSetConnectAttr(dbc, attribute, &value, 0));
+  Py_RETURN_NONE;
+}
+
 // start_tran(dbc, access_mode, isolation_level)
 static PyObject *start_tran(PyObject *self, PyObject *args) {
   SQLINTEGER dbc, access_mode, isolation_level;
@@ -525,19 +538,9 @@ static PyObject *execute(PyObject *self, PyObject *args) {
       }
       pointer = &numbers[i].d;
       buffer_length = sizeof(SQLDOUBLE);
-    } else if (value_type == SQL_BINARY) {
-      // The octets, which can be empty (unlike a string), are kept alive by
-      // params until SQLExecute returns.
-      char *s;
-      Py_ssize_t length;
-      if (PyBytes_AsStringAndSize(value, &s, &length) < 0) {
-        goto done;
-      }
-      pointer = s;
-      buffer_length = (SQLINTEGER)length;
-      inds[i] = (SQLINTEGER)length;
     } else {
-      // The bytes are kept alive by params until SQLExecute returns.
+      // The bytes (or the octets of a binary string) are kept alive by params
+      // until SQLExecute returns.
       char *s;
       Py_ssize_t length;
       if (PyBytes_AsStringAndSize(value, &s, &length) < 0) {
@@ -545,8 +548,9 @@ static PyObject *execute(PyObject *self, PyObject *args) {
       }
       pointer = s;
       buffer_length = (SQLINTEGER)length + 1;
-      // A length must be greater than zero, so an empty string (which is null
-      // terminated, like all bytes) is SQL_NTS.
+      // A length must be greater than zero (otherwise it's 07001), so an
+      // empty string or binary string (which is null terminated, like all
+      // bytes) is SQL_NTS.
       inds[i] = length ? (SQLINTEGER)length : SQL_NTS;
     }
 
@@ -877,6 +881,7 @@ static PyMethodDef methods[] = {
     {"connect", connect, METH_VARARGS, NULL},
     {"disconnect", disconnect, METH_VARARGS, NULL},
     {"set_autocommit", set_autocommit, METH_VARARGS, NULL},
+    {"set_connect_attr", set_connect_attr, METH_VARARGS, NULL},
     {"start_tran", start_tran, METH_VARARGS, NULL},
     {"end_tran", end_tran, METH_VARARGS, NULL},
     {"end_savepoint", end_savepoint, METH_VARARGS, NULL},
@@ -954,6 +959,14 @@ static const struct {
     {"SQL_INTERVAL_MINUTE_TO_SECOND", SQL_INTERVAL_MINUTE_TO_SECOND},
     {"SQL_DESC_DATETIME_INTERVAL_PRECISION", SQL_DESC_DATETIME_INTERVAL_PRECISION},
     {"SQL_DBMS_VERSION", SQL_DBMS_VERSION},
+    {"SQL_ATTR_VSQL_LOCK_TIMEOUT", SQL_ATTR_VSQL_LOCK_TIMEOUT},
+    {"SQL_ATTR_VSQL_CREATE_INDEX_TIMEOUT", SQL_ATTR_VSQL_CREATE_INDEX_TIMEOUT},
+    {"SQL_ATTR_VSQL_ISOLATION_LEVEL", SQL_ATTR_VSQL_ISOLATION_LEVEL},
+    {"SQL_ATTR_VSQL_CACHE_SIZE", SQL_ATTR_VSQL_CACHE_SIZE},
+    {"SQL_ATTR_VSQL_PAGE_SIZE", SQL_ATTR_VSQL_PAGE_SIZE},
+    {"SQL_ATTR_VSQL_FULL_FSYNC", SQL_ATTR_VSQL_FULL_FSYNC},
+    {"SQL_TRUE", SQL_TRUE},
+    {"SQL_FALSE", SQL_FALSE},
     {"SQL_VSQL_BUILD_VERSION", SQL_VSQL_BUILD_VERSION},
     {"SQL_VSQL_BUILD_COMMIT", SQL_VSQL_BUILD_COMMIT},
     {"SQL_VSQL_BUILD_DATE", SQL_VSQL_BUILD_DATE},

@@ -2,6 +2,7 @@
 errors that the vsql package never causes (such as the wrong arguments or an
 invalid handle) and for running out of memory."""
 
+import os
 import subprocess
 import sys
 
@@ -20,6 +21,7 @@ FUNCTIONS = [
     "connect",
     "disconnect",
     "set_autocommit",
+    "set_connect_attr",
     "start_tran",
     "end_tran",
     "get_info",
@@ -75,6 +77,7 @@ def test_wrong_arguments(name):
         lambda: lib.connect(INVALID, ":memory:"),
         lambda: lib.disconnect(INVALID),
         lambda: lib.set_autocommit(INVALID, True),
+        lambda: lib.set_connect_attr(INVALID, lib.SQL_ATTR_VSQL_CACHE_SIZE, 0),
         lambda: lib.start_tran(INVALID, lib.SQL_TRANSACTION_READ_WRITE,
                                lib.SQL_TRANSACTION_SERIALIZABLE),
         lambda: lib.end_tran(INVALID, True),
@@ -236,20 +239,33 @@ def test_out_of_memory(conn):
 
 def test_module_init():
     """Running out of memory when the module is created, and the module without
-    the vsql package (so there's no error factory). PyInit__libvsql is called
-    directly, since Python's import crashes if it runs out of memory after the
-    module is created."""
+    the vsql package (so there's no error factory). The module is created from
+    its definition (PyInit__libvsql returns it, since it has multi-phase
+    initialization) in the same way as an import, but without importing it,
+    since Python's import crashes if it runs out of memory after the module is
+    created."""
 
     script = f"""
-import ctypes, _testcapi
+import ctypes, importlib.machinery, sys, _testcapi
 
 init = ctypes.PyDLL({lib.__file__!r}).PyInit__libvsql
-init.restype = ctypes.py_object
+# PyInit__libvsql returns a borrowed reference to the static module
+# definition, so it can't be a py_object result: ctypes would release it, and
+# Python 3.9 would free the definition (it isn't immortal yet).
+init.restype = ctypes.c_void_p
+api = ctypes.pythonapi
+api.PyModule_FromDefAndSpec2.restype = ctypes.py_object
+api.PyModule_FromDefAndSpec2.argtypes = [ctypes.py_object, ctypes.py_object, ctypes.c_int]
+api.PyModule_ExecDef.argtypes = [ctypes.py_object, ctypes.py_object]
+spec = importlib.machinery.ModuleSpec("vsql._libvsql", None, origin={lib.__file__!r})
 
 def attempt(start):
     _testcapi.set_nomemory(start)
     try:
-        return init()
+        definition = ctypes.cast(init(), ctypes.py_object).value
+        m = api.PyModule_FromDefAndSpec2(definition, spec, sys.api_version)
+        api.PyModule_ExecDef(m, definition)
+        return m
     finally:
         _testcapi.remove_mem_hooks()
 
@@ -266,6 +282,31 @@ try:
 except RuntimeError as e:
     print(e)
 """
-    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True,
-                            check=True)
-    assert result.stdout == "vsql: invalid handle (SQLSTATE HY000)\n"
+    assert run_python(script) == "vsql: invalid handle (SQLSTATE HY000)\n"
+
+
+def run_python(script):
+    """Runs script in a new Python process and returns what it prints. The
+    process is started with posix_spawn where there is one, rather than fork,
+    because a forked child crashes once libvsql is loaded
+    (https://github.com/elliotchance/vsql/issues/1944). subprocess forks unless
+    the C library is glibc, so it can't be used on musl."""
+
+    args = [sys.executable, "-c", script]
+    if not hasattr(os, "posix_spawn"):
+        return subprocess.run(args, capture_output=True, text=True, check=True).stdout
+
+    out, err = os.pipe(), os.pipe()
+    pid = os.posix_spawn(sys.executable, args, os.environ, file_actions=[
+        (os.POSIX_SPAWN_DUP2, out[1], 1),
+        (os.POSIX_SPAWN_DUP2, err[1], 2),
+    ])
+    os.close(out[1])
+    os.close(err[1])
+    with open(out[0]) as stdout, open(err[0]) as stderr:
+        # The script prints little, so reading all of stdout first can't
+        # block it on a full stderr pipe.
+        output, errors = stdout.read(), stderr.read()
+    _, status = os.waitpid(pid, 0)
+    assert os.waitstatus_to_exitcode(status) == 0, errors
+    return output

@@ -100,6 +100,12 @@ def connect(
     autocommit: bool = False,
     isolation_level: _IsolationLevel = "READ COMMITTED",
     read_only: bool = False,
+    *,
+    lock_timeout: Union[float, datetime.timedelta, None] = None,
+    create_index_timeout: Union[float, datetime.timedelta, None] = None,
+    cache_size: Optional[int] = None,
+    page_size: Optional[int] = None,
+    full_fsync: Optional[bool] = None,
 ) -> Connection: ...
 
 class Connection:
@@ -109,6 +115,12 @@ class Connection:
         autocommit: bool = False,
         isolation_level: _IsolationLevel = "READ COMMITTED",
         read_only: bool = False,
+        *,
+        lock_timeout: Union[float, datetime.timedelta, None] = None,
+        create_index_timeout: Union[float, datetime.timedelta, None] = None,
+        cache_size: Optional[int] = None,
+        page_size: Optional[int] = None,
+        full_fsync: Optional[bool] = None,
     ) -> None: ...
     @property
     def closed(self) -> bool: ...
