@@ -1,10 +1,11 @@
 import datetime
 import os
+import re
 import weakref
 
 from . import _convert
 from . import _libvsql as lib
-from ._errors import DatabaseError, InterfaceError, NotSupportedError, ProgrammingError
+from ._errors import DatabaseError, Error, InterfaceError, NotSupportedError, ProgrammingError
 
 _isolation_levels = {
     "READ UNCOMMITTED": lib.SQL_TRANSACTION_READ_UNCOMMITTED,
@@ -37,6 +38,14 @@ class Connection:
         self._autocommit = bool(autocommit)
         self._in_transaction = False
         self._cursors = weakref.WeakSet()
+        # The custom functions and virtual tables, which must stay alive until
+        # the connection is closed. While one is running, the connection can't
+        # be used (see _check), and when one fails, its exception is kept so
+        # that it can be the cause of the error from the statement (see
+        # _failed).
+        self._routines = []
+        self._routines_running = 0
+        self._routine_exception = None
         self._dbc = None
 
         # The connection options are set before connecting (see "Connection
@@ -85,8 +94,18 @@ class Connection:
         return self._dbc is None
 
     def _check(self):
+        self._check_routines()
         if self._dbc is None:
             raise InterfaceError("the connection is closed")
+
+    def _check_routines(self):
+        """libvsql would wait forever for a statement that's running a custom
+        function or virtual table to finish, if the function used the same
+        connection."""
+
+        if self._routines_running:
+            raise ProgrammingError("a custom function or virtual table can't use the "
+                                   "connection that it's running on")
 
     @property
     def autocommit(self):
@@ -137,6 +156,21 @@ class Connection:
             for cursor in list(self._cursors):
                 cursor._open = False
 
+    def _failed(self, error, handle_type, handle):
+        """Called with the DatabaseError of a statement before it's raised.
+        It checks the transaction (see _check_transaction), and makes the
+        exception raised by a custom function or virtual table the cause of
+        the error. An exception that isn't an Exception (such as
+        KeyboardInterrupt) is raised instead."""
+
+        self._check_transaction(handle_type, handle)
+        exception, self._routine_exception = self._routine_exception, None
+        if exception is None:
+            return
+        if not isinstance(exception, Exception):
+            raise exception
+        error.__cause__ = exception
+
     def _end(self, commit):
         self._check()
         if not self._in_transaction:
@@ -184,6 +218,69 @@ class Connection:
             self._check_transaction(lib.SQL_HANDLE_DBC, self._dbc)
             raise
 
+    def create_function(self, create_function, func):
+        """Registers func as the body of an SQL function, until the connection
+        is closed. create_function is a CREATE FUNCTION statement with
+        LANGUAGE C, NO SQL and an EXTERNAL body, such as
+        "CREATE FUNCTION no_pennies(amount DOUBLE PRECISION) RETURNS DOUBLE
+        PRECISION LANGUAGE C NO SQL EXTERNAL". A function with the same name
+        and parameter types as one that already exists is a ProgrammingError
+        (42723), and a characteristic that vsql doesn't support is a
+        NotSupportedError (0A000).
+
+        func is called with an argument for each parameter (even when one is
+        NULL, which is None, unless the function is RETURNS NULL ON NULL
+        INPUT), as the Python value of its type (the same as a
+        column of that type), and returns the result (cast to the return type,
+        like a parameter), or None for NULL. If it raises an exception, the
+        statement fails with the SQLSTATE of a vsql.Error (or 38000, external
+        routine exception, for any other exception), and the exception is the
+        __cause__ of the statement's error.
+
+        func can't use this connection (or its cursors), since the statement
+        that called it is still running."""
+
+        self._check()
+        routine = _Function(self, func)
+        lib.create_function(self._dbc, create_function, routine)
+        self._routines.append(routine)
+        routine.return_type = _return_type(create_function)
+
+    def create_virtual_table(self, create_table, rows):
+        """Registers a virtual table, until the connection is closed.
+        create_table is a CREATE VIRTUAL TABLE statement, which only has the
+        name of the table and the name and type of each column. A table that
+        already exists is a ProgrammingError (42P07).
+
+        Each time the table is read, rows is called, and returns an iterable
+        of rows, where each row is a sequence of the values of the columns
+        (cast to the type of each column, like a parameter). A row with fewer
+        values than columns has NULL for the rest. Every row is read before
+        the statement goes on, so the iterable must end. If it raises an
+        exception, the statement fails in the same way as for a custom
+        function (see create_function), and it can't use this connection
+        either."""
+
+        self._check()
+        routine = _VirtualTable(self, rows)
+        lib.create_virtual_table(self._dbc, create_table, routine)
+        self._routines.append(routine)
+        routine.types = self._column_types(create_table)
+
+    def _column_types(self, create_table):
+        """The type of each column of a virtual table (such as "DATE"), from
+        preparing a query of it (which doesn't read it)."""
+
+        name = re.match(r"\s*CREATE\s+VIRTUAL\s+TABLE\s+(.*?)\s*\(", create_table,
+                        re.I | re.S).group(1)
+        stmt = lib.alloc_handle(lib.SQL_HANDLE_STMT, self._dbc)
+        try:
+            lib.prepare(stmt, f"SELECT * FROM {name}")
+            return tuple(_convert.types.get(lib.describe_col(stmt, i)[1], ("",))[0]
+                         for i in range(1, lib.num_result_cols(stmt) + 1))
+        finally:
+            lib.free_handle(lib.SQL_HANDLE_STMT, stmt)
+
     def cursor(self, scrollable=False):
         """A new cursor. The rows of a query on a scrollable cursor can be
         fetched in any order (see Cursor.scroll), otherwise they can only be
@@ -212,6 +309,7 @@ class Connection:
 
         if self._dbc is None:
             return
+        self._check_routines()
 
         try:
             for cursor in list(self._cursors):
@@ -314,8 +412,8 @@ class Cursor:
             else:
                 self._prepared = None
                 lib.exec_direct(self._stmt, operation)
-        except DatabaseError:
-            self.connection._check_transaction(lib.SQL_HANDLE_STMT, self._stmt)
+        except DatabaseError as e:
+            self.connection._failed(e, lib.SQL_HANDLE_STMT, self._stmt)
             raise
 
         n = lib.num_result_cols(self._stmt)
@@ -376,8 +474,8 @@ class Cursor:
                                     self.rownumber + 1)
             else:
                 row = lib.fetch_row(self._stmt, self._kinds)
-        except DatabaseError:
-            self.connection._check_transaction(lib.SQL_HANDLE_STMT, self._stmt)
+        except DatabaseError as e:
+            self.connection._failed(e, lib.SQL_HANDLE_STMT, self._stmt)
             raise
         if row is None:
             if not self.scrollable:
@@ -473,6 +571,7 @@ class Cursor:
 
         if self._closed:
             return
+        self.connection._check_routines()
         self._closed = True
         if self._stmt is None or self.connection.closed:
             return
@@ -504,6 +603,129 @@ def _milliseconds(timeout):
         timeout = timeout.total_seconds()
 
     return round(timeout * 1000)
+
+
+class _Routine:
+    """The callable that _libvsql calls for a custom function or virtual table
+    (see Connection.create_function), with the handle of the call (or read)
+    and a number (the number of arguments, or the batch). It returns True if
+    it succeeded, otherwise False after it set the error. It only keeps a weak
+    reference to the connection, since the connection keeps it."""
+
+    def __init__(self, connection, func):
+        self._connection = weakref.ref(connection)
+        self._func = func
+
+    def __call__(self, handle, n):
+        connection = self._connection()
+        connection._routines_running += 1
+        try:
+            self._run(handle, n)
+            return True
+        except lib.RoutineError:
+            # libvsql has the error.
+            return False
+        except BaseException as e:
+            connection._routine_exception = e
+            if isinstance(e, Error):
+                sqlstate, message = e.sqlstate or "38000", e.message
+            else:
+                sqlstate, message = "38000", f"{type(e).__name__}: {e}"
+            # A message can be at most 32766 octets (see _libvsql.set_error),
+            # and it's cut between characters.
+            message = message.encode()[:32766].decode(errors="ignore")
+            try:
+                lib.set_error(handle, sqlstate, message)
+            except lib.RoutineError:
+                # The SQLSTATE isn't an exception condition.
+                pass
+            return False
+        finally:
+            connection._routines_running -= 1
+
+
+class _Function(_Routine):
+    # How each argument is read, a tuple of (kind, converter) that's the same
+    # as a column of the type of its parameter (see _convert.types), which is
+    # described by the first call, and the name of the return type (see
+    # _return_type).
+    kinds = None
+    return_type = ""
+
+    def _run(self, call, argument_count):
+        if self.kinds is None:
+            self.kinds = tuple(
+                _convert.types.get(lib.describe_argument(call, i)[0], ("", "s", None))[1:]
+                for i in range(1, argument_count + 1))
+        args = []
+        for i, (kind, converter) in enumerate(self.kinds, 1):
+            value = lib.get_argument(call, i, kind)
+            args.append(value if converter is None or value is None else converter(value))
+        result = _convert.for_type(self._func(*args), self.return_type)
+        value_type, _, _, _, value = _convert.to_param(result)
+        lib.set_result(call, value_type, value)
+
+
+class _VirtualTable(_Routine):
+    # The name of the type of each column (see Connection._column_types).
+    types = ()
+
+    def _run(self, table, batch):
+        for row in self._func():
+            for i, value in enumerate(row, 1):
+                # A row can have more values than columns, which is an error
+                # from set_column.
+                type_name = self.types[i - 1] if i <= len(self.types) else ""
+                try:
+                    value_type, _, _, _, value = _convert.to_param(
+                        _convert.for_type(value, type_name))
+                except Error as e:
+                    e.message = f"column {i}: {e.message}"
+                    e.args = (e.message,)
+                    raise
+                lib.set_column(table, i, value_type, value)
+            lib.add_row(table)
+        lib.end_table(table)
+
+
+# The tokens of an SQL statement: a quoted identifier, a string, a word, or any
+# other character.
+_tokens = re.compile(r'"(?:[^"]|"")*"|\'(?:[^\']|\'\')*\'|\w+|\S')
+
+# The words that start a <routine characteristic> or the EXTERNAL body of a
+# CREATE FUNCTION, which end its return type.
+_characteristics = {
+    "CALLED", "CONTAINS", "DETERMINISTIC", "EXTERNAL", "LANGUAGE", "MODIFIES", "NO", "NOT",
+    "PARAMETER", "READS", "RETURNS", "SPECIFIC",
+}
+
+
+def _next_word(tokens, words):
+    """The next token of tokens that's one of words (in upper case), outside
+    parentheses."""
+
+    depth = 0
+    while True:
+        token = next(tokens)
+        text = token.group().upper()
+        depth += (text == "(") - (text == ")")
+        if not depth and text in words:
+            return token
+
+
+def _return_type(create_function):
+    """The name of the return type of a CREATE FUNCTION statement (such as
+    "DATE"), which vsql has already checked. The type is after the RETURNS
+    that follows the parameters, until a routine characteristic, and its name
+    is found by describing a CAST to it, on a ":memory:" database (so that it
+    doesn't change the transaction of the connection)."""
+
+    tokens = _tokens.finditer(create_function)
+    start = _next_word(tokens, {"RETURNS"}).end()
+    end = _next_word(tokens, _characteristics).start()
+    with Connection(":memory:", autocommit=True) as conn:
+        cursor = conn.execute(f"VALUES CAST(NULL AS {create_function[start:end]})")
+        return cursor.description[0][1]
 
 
 # The PEP 249 description of a column: (name, type_code, display_size,

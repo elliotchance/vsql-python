@@ -9,9 +9,10 @@
 #   scripts/update-amalgamation.sh v1.2.3
 #   scripts/update-amalgamation.sh vsql-v1.2.3-amalgamation.zip
 #
-# Only what's needed to compile libvsql is copied: libvsql.c, libvsql.h and the
-# licenses (not vsql, the command line program, or the files for building with
-# make). libvsql.c is one file for every OS and architecture, which defines
+# Only what's needed to compile libvsql is copied: libvsql.c, libvsql.h, the
+# licenses and VSQL_VERSION (the vsql version, which older amalgamations don't
+# have), but not vsql, the command line program, or the files for building with
+# make. libvsql.c is one file for every OS and architecture, which defines
 # everything it needs itself, so it's compiled as it is by setup.py (with
 # -std=gnu11 -fwrapv -w, like the amalgamation's Makefile).
 #
@@ -60,6 +61,9 @@ mkdir -p "$out"
 for name in libvsql.c libvsql.h LICENSE LICENSE-V; do
   cp "$source/$name" "$out/"
 done
+if [ -f "$source/VSQL_VERSION" ]; then
+  cp "$source/VSQL_VERSION" "$out/"
+fi
 
 # The libraries for each OS and architecture in vsql.mk, keyed by "OS_ARCH"
 # (such as "macos_arm64"). vsql.mk has a block for each one:

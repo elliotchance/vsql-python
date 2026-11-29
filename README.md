@@ -258,6 +258,88 @@ warnings.simplefilter("error", vsql.Warning)  # raise them instead
 `vsql.Warning` is a subclass of Python's `Warning` (which PEP 249 requires to
 be an `Exception`), with the `sqlstate` and `message`.
 
+## Custom functions
+
+`conn.create_function(create_function, func)` registers a Python function as
+the body of an SQL function, until the connection is closed. `create_function`
+is a `CREATE FUNCTION` statement with `LANGUAGE C`, `NO SQL` and an `EXTERNAL`
+body (the Python function is called through vsql's C API):
+
+```python
+def no_pennies(amount):
+    if amount is None:
+        return None
+    if amount < 0:
+        raise vsql.DataError("amount is negative", "22003")
+    return round(amount / 0.05) * 0.05
+
+conn.create_function(
+    "CREATE FUNCTION no_pennies(amount DOUBLE PRECISION) "
+    "RETURNS DOUBLE PRECISION LANGUAGE C NO SQL EXTERNAL",
+    no_pennies)
+cur.execute("SELECT product_name, no_pennies(price) AS total FROM products")
+```
+
+The other characteristics are optional, and can be in any order: `CALLED ON
+NULL INPUT` (the default) or `RETURNS NULL ON NULL INPUT` (the function isn't
+called when an argument is `NULL`, and the result is `NULL`),
+`NOT DETERMINISTIC`, `PARAMETER STYLE SQL`, `EXTERNAL NAME` and
+`EXTERNAL SECURITY`. A characteristic that vsql doesn't support (such as
+`DETERMINISTIC`) is a `NotSupportedError` (`0A000`), and a statement that isn't
+valid (such as one without `NO SQL`) is a `ProgrammingError` (`42601`).
+
+The function is called with an argument for each parameter (`NULL` is `None`),
+as the Python value of its type (see Columns). It
+returns the result, which is cast to the return type like a parameter (see
+Parameters), or `None` for `NULL`. A `datetime.datetime` is its date or time
+for a `DATE` or `TIME`, and a `datetime.date` is midnight for a `TIMESTAMP`. If
+it raises a `vsql.Error` with an SQLSTATE, the statement fails with that
+SQLSTATE, and any other exception is `38000` (external routine exception). The
+exception is the `__cause__` of the statement's error. A function with the same
+name and parameter types as one that already exists is a `ProgrammingError`
+(`42723`).
+
+The function is chosen by the types of its arguments, which aren't made
+narrower (an `INTEGER` doesn't match a `SMALLINT` parameter), and a `?`
+argument needs a `CAST`, such as `no_pennies(CAST(? AS DOUBLE PRECISION))`.
+
+## Virtual tables
+
+`conn.create_virtual_table(create_table, rows)` registers a table whose rows
+come from Python, until the connection is closed. `create_table` is a
+`CREATE VIRTUAL TABLE` statement, which only has the name of the table and the
+name and type of each column (a constraint or `DEFAULT` is a
+`ProgrammingError`, `42601`). Each time the table is read, `rows` is called,
+and returns an iterable of rows (each a sequence of the values of the columns,
+which are cast to the type of each column like a parameter):
+
+```python
+def produce():
+    yield "Apple", "0.42", True, datetime.date(2026, 11, 20)
+    yield "Banana", "0.28", False, datetime.date(2026, 11, 25)
+    yield "Avocado", "1.67", True, None
+
+conn.create_virtual_table(
+    "CREATE VIRTUAL TABLE produce (name VARCHAR(50), price NUMERIC(5, 2), "
+    "organic BOOLEAN, picked DATE)",
+    produce)
+cur.execute("SELECT name, price, picked FROM produce WHERE organic ORDER BY price")
+cur.fetchall()
+# [('Apple', Decimal('0.42'), datetime.date(2026, 11, 20)),
+#  ('Avocado', Decimal('1.67'), None)]
+```
+
+A price is a string, so it has exactly the decimal places of the `NUMERIC` (a
+`decimal.Decimal` works too). A row with fewer values than columns has `NULL`
+for the rest, and datetimes are converted for their column in the same way as a
+function's result. Every row is read before the statement goes on, so the
+iterable must end. An exception fails the statement in the same way as for a
+custom function. A table that already exists is a `ProgrammingError` (`42P07`).
+
+While a custom function or virtual table runs, the statement that called it is
+still running, so it can't use its connection or the connection's cursors
+(that's a `ProgrammingError`). It can use another connection.
+
 ## Versions
 
 `vsql.vsql_version` is the version of vsql that's compiled into the package
