@@ -3,11 +3,13 @@
 # scripts/update-amalgamation.sh) with the libraries that V used for each OS
 # and architecture (libvsql_flags.json).
 
+import hashlib
 import json
 import os
 import platform
 import shutil
 import sys
+import sysconfig
 from pathlib import Path
 
 from setuptools import Extension, setup
@@ -28,6 +30,10 @@ def os_arch():
 
 flags = json.loads((root / "libvsql_flags.json").read_text())[os_arch()]
 
+# One file for every OS and architecture, with the garbage collector and V's
+# helpers.
+AMALGAMATION = "internal/amalgamation/libvsql.c"
+
 
 class BuildExt(build_ext):
     """On Windows, the C that V generates uses GNU C (such as statement
@@ -45,6 +51,55 @@ class BuildExt(build_ext):
                 self.compiler.initialize()
             self.compiler.cc = clang_cl
         super().build_extensions()
+
+    def build_extension(self, ext):
+        """The amalgamation is compiled to an object in build/libvsql that's
+        linked into the module, rather than compiled with the module's other
+        sources, so that it's compiled once rather than for every Python (such
+        as when cibuildwheel builds a wheel for each one, from the same folder).
+        It takes minutes to compile, and doesn't include Python.h, so its object
+        doesn't depend on the Python."""
+
+        ext.sources = [source for source in ext.sources if source != AMALGAMATION]
+        ext.extra_objects = [self.amalgamation_object(ext)]
+        super().build_extension(ext)
+
+    def amalgamation_object(self, ext):
+        """The object of the amalgamation, which is compiled if there isn't one
+        for the same source, compiler and options."""
+
+        key = hashlib.sha256()
+        for path in [AMALGAMATION, "internal/amalgamation/libvsql.h"]:
+            key.update((root / path).read_bytes())
+        # Only the compiler itself and the options from CFLAGS and CPPFLAGS,
+        # since each Python's own options (from sysconfig) differ only in ways
+        # that don't matter to the object (such as warnings and frame
+        # pointers). The macOS version it's built for does
+        # (it's the Python's unless MACOSX_DEPLOYMENT_TARGET is set, which
+        # cibuildwheel does).
+        compiler = getattr(self.compiler, "cc", None) or self.compiler.compiler_so[0]
+        macos = (os.environ.get("MACOSX_DEPLOYMENT_TARGET")
+                 or sysconfig.get_config_var("MACOSX_DEPLOYMENT_TARGET"))
+        # HOST_GNU_TYPE tells glibc from musl (platform.libc_ver() only knows
+        # musl from Python 3.10). It's None on Windows.
+        host = sysconfig.get_config_var("HOST_GNU_TYPE")
+        key.update(repr([compiler, ext.extra_compile_args, sys.platform, platform.machine(),
+                         host, macos, os.environ.get("ARCHFLAGS"), os.environ.get("CFLAGS"),
+                         os.environ.get("CPPFLAGS"), self.debug]).encode())
+
+        folder = root / "build" / "libvsql" / key.hexdigest()[:16]
+        obj = folder / Path(self.compiler.object_filenames([AMALGAMATION])[0])
+        if not obj.exists():
+            # It's compiled to another folder that's then renamed, so that a
+            # build that's stopped doesn't leave part of an object.
+            partial = folder.with_name(folder.name + f".{os.getpid()}")
+            shutil.rmtree(partial, ignore_errors=True)
+            self.compiler.compile([AMALGAMATION], output_dir=str(partial),
+                                  include_dirs=ext.include_dirs,
+                                  extra_postargs=ext.extra_compile_args, debug=self.debug)
+            shutil.rmtree(folder, ignore_errors=True)
+            os.replace(partial, folder)
+        return str(obj)
 
 
 libraries = flags["libraries"]
@@ -80,12 +135,7 @@ setup(
     ext_modules=[
         Extension(
             "vsql._libvsql",
-            sources=[
-                "src/vsql/_libvsql.c",
-                # One file for every OS and architecture, with the garbage
-                # collector and V's helpers.
-                "internal/amalgamation/libvsql.c",
-            ],
+            sources=["src/vsql/_libvsql.c", AMALGAMATION],
             include_dirs=["internal/amalgamation"],
             libraries=libraries,
             extra_compile_args=extra_compile_args,
