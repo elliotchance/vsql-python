@@ -232,7 +232,9 @@ class Connection:
         NULL, which is None, unless the function is RETURNS NULL ON NULL
         INPUT), as the Python value of its type (the same as a
         column of that type), and returns the result (cast to the return type,
-        like a parameter), or None for NULL. If it raises an exception, the
+        like a parameter), or None for NULL. A datetime.timedelta or
+        YearMonthInterval result is cast to the fields of an INTERVAL return
+        type (like a CAST). If it raises an exception, the
         statement fails with the SQLSTATE of a vsql.Error (or 38000, external
         routine exception, for any other exception), and the exception is the
         __cause__ of the statement's error.
