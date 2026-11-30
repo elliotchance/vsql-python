@@ -132,7 +132,7 @@ def _set_thread_stack_size(host_type):
 _set_thread_stack_size(sysconfig.get_config_var("HOST_GNU_TYPE"))
 
 
-def connect(database, autocommit=False, isolation_level="READ COMMITTED", read_only=False, *,
+def connect(database, autocommit=False, isolation_level="SERIALIZABLE", read_only=False, *,
             lock_timeout=None, create_index_timeout=None, cache_size=None, page_size=None,
             full_fsync=None):
     """Opens a connection to a database file (which is created if it doesn't
@@ -144,10 +144,10 @@ def connect(database, autocommit=False, isolation_level="READ COMMITTED", read_o
     on. vsql runs READ UNCOMMITTED as READ COMMITTED, and REPEATABLE READ as
     SERIALIZABLE. READ UNCOMMITTED is always read only (and, because of
     https://github.com/elliotchance/vsql/issues/1947, it can't create a new
-    file or open ":memory:"). The default is READ COMMITTED, rather than
-    vsql's SERIALIZABLE, since a SERIALIZABLE transaction waits for the other
-    transactions on the file to finish. read_only is for the transactions
-    that are started when autocommit is off.
+    file or open ":memory:"). The default is SERIALIZABLE, which is vsql's
+    default too: a SERIALIZABLE transaction that changes the file waits for
+    another connection's (for up to lock_timeout). read_only is for the
+    transactions that are started when autocommit is off.
 
     The other options are vsql's, and they're vsql's defaults when they're
     None:

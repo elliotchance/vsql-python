@@ -23,7 +23,7 @@ class Connection:
     connection (and its cursors) can only be used by one thread at a time.
     """
 
-    def __init__(self, database, autocommit=False, isolation_level="READ COMMITTED",
+    def __init__(self, database, autocommit=False, isolation_level="SERIALIZABLE",
                  read_only=False, *, lock_timeout=None, create_index_timeout=None,
                  cache_size=None, page_size=None, full_fsync=None):
         level = isolation_level.upper() if isinstance(isolation_level, str) else None

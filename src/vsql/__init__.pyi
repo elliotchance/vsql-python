@@ -98,7 +98,7 @@ _IsolationLevel: TypeAlias = Literal[
 def connect(
     database: Union[str, bytes, os.PathLike[str], os.PathLike[bytes]],
     autocommit: bool = False,
-    isolation_level: _IsolationLevel = "READ COMMITTED",
+    isolation_level: _IsolationLevel = "SERIALIZABLE",
     read_only: bool = False,
     *,
     lock_timeout: Union[float, datetime.timedelta, None] = None,
@@ -113,7 +113,7 @@ class Connection:
         self,
         database: Union[str, bytes, os.PathLike[str], os.PathLike[bytes]],
         autocommit: bool = False,
-        isolation_level: _IsolationLevel = "READ COMMITTED",
+        isolation_level: _IsolationLevel = "SERIALIZABLE",
         read_only: bool = False,
         *,
         lock_timeout: Union[float, datetime.timedelta, None] = None,

@@ -575,8 +575,10 @@ def test_transactions(path):
     with vsql.connect(path, autocommit=True) as conn:
         conn.execute("CREATE TABLE foo (x INTEGER)")
 
+    # Another connection in this thread can only read while conn is in a
+    # transaction if it's READ COMMITTED (a SERIALIZABLE one would wait).
     def count():
-        with vsql.connect(path) as other:
+        with vsql.connect(path, isolation_level="READ COMMITTED") as other:
             return scalar(other, "SELECT COUNT(*) FROM foo")
 
     conn = vsql.connect(path)
@@ -630,13 +632,16 @@ def test_transactions(path):
 
 def test_transaction_rolled_back_by_vsql(path):
     """A 40001 rolls back the whole transaction, so the next statement starts a
-    new one (which rollback undoes). Other errors only undo the statement."""
+    new one (which rollback undoes). Other errors only undo the statement.
+    READ COMMITTED transactions don't wait for each other, so the 40001 is
+    from changing the same row."""
 
     with vsql.connect(path) as conn:
         conn.execute("CREATE TABLE t (x INTEGER PRIMARY KEY)")
         conn.execute("INSERT INTO t (x) VALUES (1)")
 
-    a, b = vsql.connect(path), vsql.connect(path)
+    a = vsql.connect(path, isolation_level="READ COMMITTED")
+    b = vsql.connect(path, isolation_level="READ COMMITTED")
     a.execute("UPDATE t SET x = 100 WHERE x = 1")
     b.execute("INSERT INTO t (x) VALUES (50)")
     cur = b.execute("SELECT x FROM t")
