@@ -34,7 +34,7 @@ type, which is cast to the type it's used as:
     None                 NULL
     bool                 BOOLEAN
     int                  BIGINT (NUMERIC if it's out of range)
-    float                DOUBLE PRECISION
+    float                DOUBLE PRECISION (NaN and infinity are 22003)
     str                  CHARACTER VARYING
     decimal.Decimal      NUMERIC (it must be finite)
     datetime.datetime    TIMESTAMP(6) (WITH TIME ZONE if it's aware)

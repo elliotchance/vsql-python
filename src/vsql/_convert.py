@@ -157,13 +157,23 @@ def to_param(value):
 
 
 def for_type(value, type_name):
-    """A datetime value for a result or column of a datetime type (such as
-    "DATE", from describing it), since vsql can't cast the string of one
-    kind of datetime to another: a datetime.datetime is its date or time for
-    a DATE or TIME, and a datetime.date is midnight for a TIMESTAMP. Any
-    other value is the same."""
+    """A datetime or interval value for a result or column of a datetime or
+    interval type (such as "DATE", from describing it), since vsql can't cast
+    the string of one kind of datetime to another: a datetime.datetime is its
+    date or time for a DATE or TIME, and a datetime.date is midnight for a
+    TIMESTAMP. An interval is its literal (such as
+    "INTERVAL '1-02' YEAR(8) TO MONTH"), which is cast to the fields of the
+    interval type (like a CAST, so INTERVAL '1:30' HOUR TO MINUTE is 1 hour for
+    an INTERVAL HOUR), rather than its value, which must have the same fields.
+    Any other value is the same."""
 
-    if isinstance(value, datetime.datetime):
+    if type_name.startswith("INTERVAL "):
+        leading = _MAX_LEADING_PRECISION
+        if isinstance(value, datetime.timedelta):
+            return f"INTERVAL '{_day_time_string(value)}' DAY({leading}) TO SECOND(6)"
+        if isinstance(value, YearMonthInterval):
+            return f"INTERVAL '{value}' YEAR({leading}) TO MONTH"
+    elif isinstance(value, datetime.datetime):
         if type_name == "DATE":
             return value.date()
         if type_name == "TIME":
@@ -193,6 +203,17 @@ def _day_time_interval(value):
     """An INTERVAL DAY TO SECOND(6), with as many digits for the days as it
     needs."""
 
+    s = _day_time_string(value)
+
+    # The ColumnSize of an interval is its length in positions (the sign, the
+    # days, " HH:MM:SS" and the 6 fractional digits after a period).
+    return (lib.SQL_CHAR, lib.SQL_INTERVAL_DAY_TO_SECOND, len(s), 6, s.encode())
+
+
+def _day_time_string(value):
+    """The value of a datetime.timedelta as an INTERVAL DAY TO SECOND(6), such
+    as "-3 04:05:06.500000"."""
+
     us = value // datetime.timedelta(microseconds=1)
     sign = "-" if us < 0 else ""
     seconds, us = divmod(abs(us), 1_000_000)
@@ -201,11 +222,8 @@ def _day_time_interval(value):
     days, hour = divmod(hours, 24)
     if len(str(days)) > _MAX_LEADING_PRECISION:
         raise DataError(f"{value!r} has more than {_MAX_LEADING_PRECISION} digits of days")
-    s = f"{sign}{days} {hour:02d}:{minute:02d}:{second:02d}.{us:06d}"
 
-    # The ColumnSize of an interval is its length in positions (the sign, the
-    # days, " HH:MM:SS" and the 6 fractional digits after a period).
-    return (lib.SQL_CHAR, lib.SQL_INTERVAL_DAY_TO_SECOND, len(s), 6, s.encode())
+    return f"{sign}{days} {hour:02d}:{minute:02d}:{second:02d}.{us:06d}"
 
 
 def _datetime(parameter_type, s):

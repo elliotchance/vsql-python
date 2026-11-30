@@ -109,11 +109,23 @@ def test_function_overloads(conn):
         ("VARCHAR(1000)", "'" + "x" * 1000 + "'", "x" * 1000),
         ("VARBINARY(10)", "X'0001'", b"\x00\x01"),
         ("BINARY VARYING(1000)", "X'" + "ab" * 1000 + "'", b"\xab" * 1000),
+        # A large object parameter takes a character or binary string.
+        ("CLOB(100)", "'hé'", "hé"),
+        ("CHARACTER LARGE OBJECT(100)", "CAST('hé' AS VARCHAR(10))", "hé"),
+        ("BLOB(100)", "X'0001'", b"\x00\x01"),
         ("DATE", "DATE '2026-11-28'", datetime.date(2026, 11, 28)),
         ("TIME(3)", "TIME '10:20:30.5'", datetime.time(10, 20, 30, 500000)),
         ("t TIMESTAMP(6) WITH TIME ZONE", "TIMESTAMP '2026-11-28 10:20:30+05:30'",
          datetime.datetime(2026, 11, 28, 10, 20, 30,
                            tzinfo=datetime.timezone(datetime.timedelta(hours=5, minutes=30)))),
+        ("INTERVAL YEAR TO MONTH", "INTERVAL -'1-02' YEAR TO MONTH",
+         vsql.YearMonthInterval(years=-1, months=-2)),
+        ("INTERVAL MONTH", "INTERVAL '5' MONTH", vsql.YearMonthInterval(months=5)),
+        ("i INTERVAL DAY(3) TO SECOND(6)", "INTERVAL '-3 04:05:06.5' DAY TO SECOND",
+         -datetime.timedelta(days=3, hours=4, minutes=5, seconds=6.5)),
+        ("INTERVAL HOUR TO MINUTE", "INTERVAL '1:30' HOUR TO MINUTE",
+         datetime.timedelta(hours=1, minutes=30)),
+        ("INTERVAL SECOND(2, 3)", "INTERVAL '5.25' SECOND", datetime.timedelta(seconds=5.25)),
     ],
 )
 def test_function_arguments(conn, param, arg, want):
@@ -162,6 +174,25 @@ def test_function_with_many_parameters(conn):
         ("TIME WITH TIME ZONE", datetime.datetime(2026, 11, 28, 10, 20, 30, tzinfo=PLUS_0530),
          datetime.time(10, 20, 30, tzinfo=PLUS_0530)),
         ("TIMESTAMP", datetime.date(2026, 11, 28), datetime.datetime(2026, 11, 28)),
+        ("INTERVAL YEAR TO MONTH", vsql.YearMonthInterval(years=1, months=2),
+         vsql.YearMonthInterval(years=1, months=2)),
+        ("INTERVAL DAY TO SECOND(6)", -datetime.timedelta(days=3, microseconds=5),
+         -datetime.timedelta(days=3, microseconds=5)),
+        ("INTERVAL DAY(8)", datetime.timedelta(days=99999999), datetime.timedelta(days=99999999)),
+        # An interval is cast to the fields of the return type.
+        ("INTERVAL HOUR TO MINUTE", datetime.timedelta(hours=1, minutes=30),
+         datetime.timedelta(hours=1, minutes=30)),
+        ("INTERVAL HOUR", datetime.timedelta(hours=1, minutes=30), datetime.timedelta(hours=1)),
+        ("INTERVAL SECOND(2, 3)", datetime.timedelta(seconds=5.25),
+         datetime.timedelta(seconds=5.25)),
+        ("INTERVAL YEAR", vsql.YearMonthInterval(years=2, months=3),
+         vsql.YearMonthInterval(years=2)),
+        ("INTERVAL MONTH", vsql.YearMonthInterval(years=1, months=2),
+         vsql.YearMonthInterval(months=14)),
+        # A string is the value or the literal of an interval.
+        ("INTERVAL YEAR TO MONTH", "1-2", vsql.YearMonthInterval(years=1, months=2)),
+        ("INTERVAL YEAR TO MONTH", "INTERVAL '1-2' YEAR TO MONTH",
+         vsql.YearMonthInterval(years=1, months=2)),
     ],
 )
 def test_function_results(conn, return_type, result, want):
@@ -179,6 +210,9 @@ def test_function_results(conn, return_type, result, want):
         ("x", vsql.DataError, "22018"),
         # A result that can't be a parameter.
         (object(), vsql.DatabaseError, "38000"),
+        # A result that isn't finite.
+        (float("nan"), vsql.DataError, "22003"),
+        (float("-inf"), vsql.DataError, "22003"),
     ],
 )
 def test_function_result_errors(conn, result, error, sqlstate):
@@ -187,6 +221,44 @@ def test_function_result_errors(conn, result, error, sqlstate):
     with pytest.raises(error) as e:
         conn.execute("VALUES f()")
     assert e.value.sqlstate == sqlstate
+
+
+@pytest.mark.parametrize(
+    "return_type, result, error, sqlstate",
+    [
+        # An interval with more days than the leading field precision.
+        ("INTERVAL DAY(2)", datetime.timedelta(days=100), vsql.DataError, "22015"),
+        ("INTERVAL DAY TO SECOND", datetime.timedelta(days=10**8), vsql.DatabaseError, "38000"),
+        # A year-month interval can't be a day-time interval.
+        ("INTERVAL DAY TO SECOND", vsql.YearMonthInterval(years=1), vsql.DataError, "22006"),
+    ],
+)
+def test_function_interval_result_errors(conn, return_type, result, error, sqlstate):
+    conn.create_function(f"CREATE FUNCTION f(INTEGER) RETURNS {return_type}"
+                         " LANGUAGE C NO SQL EXTERNAL", lambda _: result)
+    with pytest.raises(error) as e:
+        conn.execute("VALUES f(1)")
+    assert e.value.sqlstate == sqlstate
+
+
+def test_function_intervals(conn):
+    """The example in the README."""
+
+    def overtime(worked):
+        return max(worked - datetime.timedelta(hours=8), datetime.timedelta())
+
+    conn.create_function("CREATE FUNCTION overtime(worked INTERVAL HOUR TO MINUTE) "
+                         "RETURNS INTERVAL HOUR TO MINUTE LANGUAGE C NO SQL EXTERNAL", overtime)
+    cur = conn.execute("VALUES overtime(INTERVAL '9:45' HOUR TO MINUTE), "
+                       "overtime(INTERVAL '7:30' HOUR TO MINUTE)")
+    assert cur.fetchall() == [(datetime.timedelta(hours=1, minutes=45),),
+                              (datetime.timedelta(),)]
+
+    conn.create_function("CREATE FUNCTION half(i INTERVAL YEAR TO MONTH) "
+                         "RETURNS INTERVAL YEAR TO MONTH LANGUAGE C NO SQL EXTERNAL",
+                         lambda i: vsql.YearMonthInterval(months=i.total_months // 2))
+    assert conn.execute("VALUES half(INTERVAL '1-03' YEAR TO MONTH)").fetchone() == (
+        vsql.YearMonthInterval(months=7),)
 
 
 def test_function_errors(conn):
@@ -424,6 +496,17 @@ def test_virtual_table_datetimes(conn):
         datetime.time(10, 20, 30, tzinfo=PLUS_0530),
         datetime.datetime(2026, 11, 28),
     )]
+
+
+def test_virtual_table_intervals(conn):
+    """An interval is cast to the fields of its column."""
+
+    conn.create_virtual_table(
+        "CREATE VIRTUAL TABLE shifts (worked INTERVAL HOUR TO MINUTE, term INTERVAL YEAR)",
+        lambda: [(datetime.timedelta(hours=7, minutes=30, seconds=10),
+                  vsql.YearMonthInterval(years=2, months=5))])
+    assert conn.execute("SELECT * FROM shifts").fetchall() == [
+        (datetime.timedelta(hours=7, minutes=30), vsql.YearMonthInterval(years=2))]
 
 
 def test_routines_on_many_threads():

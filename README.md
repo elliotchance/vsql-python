@@ -124,7 +124,7 @@ Python type is sent as an SQL type, which is cast to the type it's used as:
 | `None`                    | `NULL`                                       |
 | `bool`                    | `BOOLEAN`                                    |
 | `int`                     | `BIGINT` (`NUMERIC` if it's out of range)    |
-| `float`                   | `DOUBLE PRECISION`                           |
+| `float`                   | `DOUBLE PRECISION` (it must be finite)       |
 | `str`                     | `CHARACTER VARYING`                          |
 | `decimal.Decimal`         | `NUMERIC` (it must be finite)                |
 | `datetime.datetime`       | `TIMESTAMP(6)` (`WITH TIME ZONE` if aware)   |
@@ -136,7 +136,9 @@ Python type is sent as an SQL type, which is cast to the type it's used as:
 
 A string can't be a binary string (or the other way around), and a
 year-month interval can't be a day-time interval (`07006`). A
-`datetime.timedelta` can have up to 99,999,999 days (`DAY(8)`).
+`datetime.timedelta` can have up to 99,999,999 days (`DAY(8)`). A `float`
+that's NaN or infinity is a `DataError` (`22003`), as is a custom function's
+result or a virtual table's value that isn't finite.
 
 ## Scrolling
 
@@ -292,7 +294,12 @@ The function is called with an argument for each parameter (`NULL` is `None`),
 as the Python value of its type (see Columns). It
 returns the result, which is cast to the return type like a parameter (see
 Parameters), or `None` for `NULL`. A `datetime.datetime` is its date or time
-for a `DATE` or `TIME`, and a `datetime.date` is midnight for a `TIMESTAMP`. If
+for a `DATE` or `TIME`, and a `datetime.date` is midnight for a `TIMESTAMP`. A
+`datetime.timedelta` or `vsql.YearMonthInterval` is cast to the fields of an
+`INTERVAL` return type (like a `CAST`, so 1 hour 30 minutes is 1 hour for an
+`INTERVAL HOUR`), and a string is the value of the interval (such as `"1-2"`
+for an `INTERVAL YEAR TO MONTH`) or its literal (`"INTERVAL '1-2' YEAR TO
+MONTH"`). If
 it raises a `vsql.Error` with an SQLSTATE, the statement fails with that
 SQLSTATE, and any other exception is `38000` (external routine exception). The
 exception is the `__cause__` of the statement's error. A function with the same
@@ -301,7 +308,30 @@ name and parameter types as one that already exists is a `ProgrammingError`
 
 The function is chosen by the types of its arguments, which aren't made
 narrower (an `INTEGER` doesn't match a `SMALLINT` parameter), and a `?`
-argument needs a `CAST`, such as `no_pennies(CAST(? AS DOUBLE PRECISION))`.
+argument needs a `CAST`, such as `no_pennies(CAST(? AS DOUBLE PRECISION))`. A
+`CLOB` parameter takes any character string, and a `BLOB` parameter any binary
+string.
+
+Parameters and results can be intervals, with any fields and precisions:
+
+```python
+def overtime(worked):
+    return max(worked - datetime.timedelta(hours=8), datetime.timedelta())
+
+conn.create_function(
+    "CREATE FUNCTION overtime(worked INTERVAL HOUR TO MINUTE) "
+    "RETURNS INTERVAL HOUR TO MINUTE LANGUAGE C NO SQL EXTERNAL",
+    overtime)
+cur.execute("VALUES overtime(INTERVAL '9:45' HOUR TO MINUTE)")
+cur.fetchone()  # (datetime.timedelta(seconds=6300),)
+
+conn.create_function(
+    "CREATE FUNCTION half(i INTERVAL YEAR TO MONTH) "
+    "RETURNS INTERVAL YEAR TO MONTH LANGUAGE C NO SQL EXTERNAL",
+    lambda i: vsql.YearMonthInterval(months=i.total_months // 2))
+cur.execute("VALUES half(INTERVAL '1-03' YEAR TO MONTH)")
+cur.fetchone()  # (YearMonthInterval(years=0, months=7),)
+```
 
 ## Virtual tables
 

@@ -267,6 +267,20 @@ def test_parameter_errors(conn, parameters, error, message):
         conn.execute("VALUES CAST(? AS INTEGER)", parameters)
 
 
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+def test_float_parameters_must_be_finite(conn, value):
+    """A float that isn't finite is out of range, as a value or when it's
+    stored."""
+
+    with pytest.raises(vsql.DataError) as e:
+        conn.execute("VALUES CAST(? AS DOUBLE PRECISION)", [value])
+    assert e.value.sqlstate == "22003"
+    conn.execute("CREATE TABLE foo (x REAL)")
+    with pytest.raises(vsql.DataError) as e:
+        conn.execute("INSERT INTO foo (x) VALUES (?)", [value])
+    assert e.value.sqlstate == "22003"
+
+
 def test_binary_parameters_in_where(conn):
     conn.execute("CREATE TABLE foo (b VARBINARY(10), i INTEGER)")
     conn.cursor().executemany("INSERT INTO foo (b, i) VALUES (?, ?)", [(b"\x00", 1), (b"\xff", 2)])
