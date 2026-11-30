@@ -53,22 +53,31 @@ holdable), so its rows can still be fetched, but `conn.rollback()` closes it.
 ### Isolation levels
 
 ```python
-conn = vsql.connect("test.vsql", isolation_level="SERIALIZABLE", read_only=False)
+conn = vsql.connect("test.vsql", isolation_level="READ COMMITTED", read_only=False)
 ```
 
-`isolation_level` is `"READ COMMITTED"` (the default), `"SERIALIZABLE"`,
-`"REPEATABLE READ"` (which vsql runs as `SERIALIZABLE`) or
-`"READ UNCOMMITTED"` (which vsql runs as `READ COMMITTED`, and is always read
-only), in any case. It's the isolation level of the transactions that the
-driver starts when autocommit is off, and of each statement when it's on.
-`read_only=True` starts `READ ONLY` transactions, where a change is `25006`.
+`isolation_level` is `"SERIALIZABLE"` (the default, as in vsql and the SQL
+standard), `"READ COMMITTED"`, `"REPEATABLE READ"` (which vsql runs as
+`SERIALIZABLE`) or `"READ UNCOMMITTED"` (which vsql runs as `READ COMMITTED`,
+and is always read only), in any case. It's the isolation level of the
+transactions that the driver starts when autocommit is off, and of each
+statement when it's on. `read_only=True` starts `READ ONLY` transactions,
+where a change is `25006`.
 
-vsql's own default is `SERIALIZABLE`, but a `SERIALIZABLE` transaction waits
-for the other transactions on the same file to finish (for up to 5 seconds by
-default, see `lock_timeout`, then it's `40001`). With autocommit off, a
-connection is in a transaction from its first statement until it commits or
-rolls back, so the driver's default is `READ COMMITTED` instead, which only
-fails (`40001`) when two transactions change the same row.
+With one connection, nothing ever waits. vsql allows one `READ WRITE`
+`SERIALIZABLE` transaction on a file at a time, so another connection's waits
+for it to finish (for up to `lock_timeout`, 5 seconds by default, then it's
+`40001`). Connections in separate threads or processes take turns, but two
+connections in one thread always time out while one of them holds a write
+transaction.
+
+With autocommit off (the DB-API default), a connection is in a transaction
+from its first statement until `commit()` or `rollback()`, so after a change
+it holds up the other connections' changes until it commits: commit promptly.
+An app that shares a file with long transactions can use `"READ COMMITTED"`,
+which never waits, but its commit fails fast with `40001` while a
+`SERIALIZABLE` transaction is changing the file, so it should retry on
+`40001`.
 
 `"READ UNCOMMITTED"` can't create a new file or open `:memory:` yet (`08001`,
 [vsql#1947](https://github.com/elliotchance/vsql/issues/1947)).

@@ -70,14 +70,13 @@ def test_invalid_options(path, options, error):
 
 
 def test_lock_timeout(path):
-    """A SERIALIZABLE transaction waits for another connection for up to
-    lock_timeout, then fails with 40001."""
+    """A SERIALIZABLE transaction (the default) waits for another
+    connection for up to lock_timeout, then fails with 40001."""
 
     with vsql.connect(path, autocommit=True) as conn:
         conn.execute("CREATE TABLE t (x INTEGER)")
 
-    with vsql.connect(path, isolation_level="SERIALIZABLE") as a, \
-            vsql.connect(path, isolation_level="SERIALIZABLE", lock_timeout=0.1) as b:
+    with vsql.connect(path) as a, vsql.connect(path, lock_timeout=0.1) as b:
         a.execute("INSERT INTO t (x) VALUES (1)")
         start = time.monotonic()
         with pytest.raises(vsql.OperationalError) as e:
