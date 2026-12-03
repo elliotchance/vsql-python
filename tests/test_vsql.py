@@ -92,6 +92,10 @@ def scalar(conn, query, parameters=None):
          datetime.timedelta(minutes=5, seconds=6, microseconds=700000),
          "INTERVAL MINUTE TO SECOND"),
         ("CAST(NULL AS INTERVAL DAY)", None, "INTERVAL DAY"),
+        ("""JSON('{"a": [1, 2], "b": null}')""", '{"a":[1,2],"b":null}', "JSON"),
+        ("JSON(' [true, 1.5, \"x\"] ')", '[true,1.5,"x"]', "JSON"),
+        ("JSON('null')", "null", "JSON"),
+        ("CAST(NULL AS JSON)", None, "JSON"),
     ],
 )
 def test_column_values(conn, expr, want, type_name):
@@ -124,6 +128,22 @@ def test_type_objects(conn):
     assert clob == vsql.STRING
     assert decfloat == vsql.NUMBER
     assert day == vsql.DATETIME and year_month == vsql.DATETIME
+
+
+def test_json(conn):
+    conn.execute("CREATE TABLE docs (id INTEGER, doc JSON)")
+    conn.execute("""INSERT INTO docs VALUES (1, JSON('{"a": [1, 2]}')), (2, JSON('null')),
+        (3, NULL), (4, JSON(?))""", ['{"b" : "x"}'])
+    cur = conn.execute("SELECT doc FROM docs ORDER BY id")
+    assert cur.description[0][:2] == ("DOC", "JSON")
+    assert cur.description[0][1] == vsql.STRING
+    assert cur.description[0][1] not in (vsql.NUMBER, vsql.BINARY, vsql.DATETIME)
+    assert cur.description[0][6]
+    assert cur.fetchall() == [('{"a":[1,2]}',), ("null",), (None,), ('{"b":"x"}',)]
+
+    with pytest.raises(vsql.DataError) as e:
+        conn.execute("VALUES JSON('{')")
+    assert e.value.sqlstate == "22032"
 
 
 def test_description(conn):
