@@ -53,6 +53,7 @@ The Python type of each column type:
     REAL, DOUBLE PRECISION             float
     DECIMAL, NUMERIC, DECFLOAT         decimal.Decimal
     CHARACTER, VARCHAR, CLOB           str
+    JSON                               str (the JSON text)
     BINARY, VARBINARY, BLOB            bytes
     BOOLEAN                            bool
     DATE                               datetime.date
@@ -65,7 +66,7 @@ The Python type of each column type:
 A NULL is None. A value WITH TIME ZONE is aware (with a fixed offset), and
 otherwise it's naive. The type_code in a cursor's description is the name of
 the type (such as "INTEGER" or "INTERVAL DAY TO SECOND"), which compares equal
-to STRING, BINARY, NUMBER or DATETIME.
+to STRING (which includes JSON), BINARY, NUMBER or DATETIME.
 
 Errors
 
@@ -213,7 +214,7 @@ class _TypeObject:
         return hash(self.type_names)
 
 
-STRING = _TypeObject("CHARACTER", "CHARACTER VARYING", "CHARACTER LARGE OBJECT")
+STRING = _TypeObject("CHARACTER", "CHARACTER VARYING", "CHARACTER LARGE OBJECT", "JSON")
 BINARY = _TypeObject("BINARY", "BINARY VARYING", "BINARY LARGE OBJECT")
 NUMBER = _TypeObject("SMALLINT", "INTEGER", "BIGINT", "REAL", "DOUBLE PRECISION", "DECIMAL",
                      "NUMERIC", "DECFLOAT")

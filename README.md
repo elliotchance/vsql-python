@@ -177,6 +177,7 @@ until the cursor is closed, or executes another statement).
 | `REAL`, `DOUBLE PRECISION`       | `float`             |
 | `DECIMAL`, `NUMERIC`, `DECFLOAT` | `decimal.Decimal`   |
 | `CHARACTER`, `VARCHAR`, `CLOB`   | `str`               |
+| `JSON`                           | `str` (the JSON text) |
 | `BINARY`, `VARBINARY`, `BLOB`    | `bytes`             |
 | `BOOLEAN`                        | `bool`              |
 | `DATE`                           | `datetime.date`     |
@@ -187,6 +188,12 @@ until the cursor is closed, or executes another statement).
 
 A `NULL` is `None`. A value `WITH TIME ZONE` is aware (with a fixed offset),
 otherwise it's naive.
+
+A `JSON` value is its compact JSON text (without white space), which isn't
+parsed, so `JSON('{"a": [1, 2]}')` is `'{"a":[1,2]}'` (use `json.loads` for the
+Python objects) and the JSON null (`JSON('null')`) is `"null"`, not `None`. A
+`JSON` value can't be a parameter: a string is parsed with `JSON(?)`, such as
+`INSERT INTO t VALUES (JSON(?))`.
 
 A year-month interval isn't a `datetime.timedelta`, since a month doesn't have
 a fixed length. `vsql.YearMonthInterval(years=1, months=2)` is a number of
@@ -201,8 +208,8 @@ print(i.total_months)  # -14
 
 The `type_code` in `cursor.description` is the name of the type (such as
 `"INTEGER"` or `"INTERVAL DAY TO SECOND"`), which compares equal to
-`vsql.NUMBER`, `vsql.STRING`, `vsql.BINARY` or `vsql.DATETIME` (which includes
-the intervals). The `internal_size` is the length of a string (in octets, 4 for
+`vsql.NUMBER`, `vsql.STRING` (which includes `JSON`), `vsql.BINARY` or
+`vsql.DATETIME` (which includes the intervals). The `internal_size` is the length of a string (in octets, 4 for
 each character) or a binary string, the precision of a number, or the length of
 a datetime or interval (which is also its `display_size`). The `precision` and
 `scale` are those of a `DECIMAL` or `NUMERIC`, the precision of a `DECFLOAT`

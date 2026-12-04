@@ -364,6 +364,8 @@ types = {
     lib.SQL_BINARY: ("BINARY", "b", None),
     lib.SQL_VARBINARY: ("BINARY VARYING", "b", None),
     lib.SQL_BLOB: ("BINARY LARGE OBJECT", "b", None),
+    # The compact JSON text (it isn't parsed).
+    lib.SQL_JSON: ("JSON", "s", None),
     lib.SQL_BOOLEAN: ("BOOLEAN", "s", parse_boolean),
     lib.SQL_TYPE_DATE: ("DATE", "s", parse_date),
     lib.SQL_TYPE_TIME: ("TIME", "s", parse_time),
