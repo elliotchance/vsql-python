@@ -143,12 +143,10 @@ def connect(database, autocommit=False, isolation_level="SERIALIZABLE", read_onl
     or "SERIALIZABLE", in any case) is the isolation level of the transactions
     that are started when autocommit is off, and of each statement when it's
     on. vsql runs READ UNCOMMITTED as READ COMMITTED, and REPEATABLE READ as
-    SERIALIZABLE. READ UNCOMMITTED is always read only (and, because of
-    https://github.com/elliotchance/vsql/issues/1947, it can't create a new
-    file or open ":memory:"). The default is SERIALIZABLE, which is vsql's
-    default too: a SERIALIZABLE transaction that changes the file waits for
-    another connection's (for up to lock_timeout). read_only is for the
-    transactions that are started when autocommit is off.
+    SERIALIZABLE. READ UNCOMMITTED is always read only. The default is
+    SERIALIZABLE, which is vsql's default too: a SERIALIZABLE transaction that
+    changes the file waits for another connection's (for up to lock_timeout).
+    read_only is for the transactions that are started when autocommit is off.
 
     The other options are vsql's, and they're vsql's defaults when they're
     None:

@@ -105,8 +105,7 @@ def test_lock_timeout_outside_transactions(path):
 
 
 def test_read_uncommitted(path):
-    """READ UNCOMMITTED is read only, outside a transaction too. It can only
-    open a file that exists (https://github.com/elliotchance/vsql/issues/1947)."""
+    """READ UNCOMMITTED is read only, outside a transaction too."""
 
     with vsql.connect(path, autocommit=True) as conn:
         conn.execute("CREATE TABLE t (x INTEGER)")
@@ -117,3 +116,28 @@ def test_read_uncommitted(path):
         with pytest.raises(vsql.OperationalError) as e:
             conn.execute("INSERT INTO t (x) VALUES (2)")
         assert e.value.sqlstate == "25006"
+
+
+@pytest.mark.parametrize("new", ["new.vsql", ":memory:"])
+def test_read_uncommitted_new(tmp_path, new):
+    """READ UNCOMMITTED can create a new file and open ":memory:", which are
+    read only too."""
+
+    database = new if new == ":memory:" else tmp_path / new
+    with vsql.connect(database, autocommit=True, isolation_level="READ UNCOMMITTED") as conn:
+        assert conn.execute("SELECT 1").fetchall() == [(1,)]
+        with pytest.raises(vsql.OperationalError) as e:
+            conn.execute("CREATE TABLE t (x INTEGER)")
+        assert e.value.sqlstate == "25006"
+
+
+def test_long_path(tmp_path):
+    """A path can be longer than 128 octets."""
+
+    path = tmp_path / ("d" * 100) / ("f" * 100 + ".vsql")
+    path.parent.mkdir()
+    assert len(str(path).encode()) > 128
+    with vsql.connect(path, autocommit=True) as conn:
+        conn.execute("CREATE TABLE t (x INTEGER)")
+    with vsql.connect(path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM t").fetchall() == [(0,)]
