@@ -79,9 +79,6 @@ which never waits, but its commit fails fast with `40001` while a
 `SERIALIZABLE` transaction is changing the file, so it should retry on
 `40001`.
 
-`"READ UNCOMMITTED"` can't create a new file or open `:memory:` yet (`08001`,
-[vsql#1947](https://github.com/elliotchance/vsql/issues/1947)).
-
 ### Connection options
 
 vsql's connection options are keyword arguments of `vsql.connect`:
